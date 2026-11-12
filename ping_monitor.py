@@ -2526,8 +2526,13 @@ class PingMonitorApp(QMainWindow):
 
         if update_table:
             if status == "DNS Error":
+                data["had_dns_error"] = True
                 self.remove_host_row(target)
+                self.update_dns_pill()
             else:
+                if data.get("had_dns_error"):
+                    data["had_dns_error"] = False
+                    self.update_dns_pill()
                 loss_pct = (
                     round(((data["sent"] - data["received"]) / data["sent"]) * 100, 1)
                     if data["sent"] else None
@@ -2556,7 +2561,6 @@ class PingMonitorApp(QMainWindow):
         if hasattr(self, "probe_task") and self.probe_task is not None and hasattr(self.probe_task.signals, "batch_completed"):
             return
         self._process_single_result(target, result, update_table=True, trigger_sort=False)
-        self.update_footer_stats()
 
     @Slot(int, list)
     def _handle_probe_batch(self, run_id, batch):
@@ -2567,7 +2571,6 @@ class PingMonitorApp(QMainWindow):
         for item in batch:
             if isinstance(item, (tuple, list)) and len(item) == 2:
                 self._process_single_result(item[0], item[1], update_table=True, trigger_sort=False)
-        self.update_footer_stats()
 
     def set_controls_enabled(self, enabled):
         self.host_entry.setEnabled(enabled)
@@ -2622,7 +2625,13 @@ class PingMonitorApp(QMainWindow):
     def update_row(self, host, values, trigger_sort: bool = False, sort_values: dict | None = None):
         col0_item = self._host_items.get(host)
         if col0_item is None:
-            return
+            # Re-insert row if host was previously removed (e.g. recovering from a DNS Error)
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            col0_item = SortableTableWidgetItem(str(values[0]))
+            col0_item.setTextAlignment(Qt.AlignCenter)
+            self.table.setItem(row, 0, col0_item)
+            self._host_items[host] = col0_item
         row = col0_item.row()
         if row < 0:
             return
@@ -2696,7 +2705,12 @@ class PingMonitorApp(QMainWindow):
                 dlg = HostDetailDialog(host, data, dark=self._is_dark, parent=self)
                 dlg.exec()
 
-    def update_dns_pill(self, count: int):
+    def update_dns_pill(self, count: int | None = None):
+        if count is None:
+            count = sum(
+                1 for data in self.host_data.values()
+                if data.get("last_status") == "DNS Error"
+            )
         self._dns_error_count = count
         if not hasattr(self, "dns_issues_btn"):
             return

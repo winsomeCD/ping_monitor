@@ -756,6 +756,78 @@ class PingMonitorAppTests(unittest.TestCase):
         self.application.processEvents()
         self.assertEqual(self.window.host_entry.text(), "10.128.7.0/24")
 
+    def test_dns_error_host_recovery_reinserts_into_table(self):
+        target = "flaky-recovered.example"
+        self.window._run_id = 123
+        self.window.is_monitoring = True
+        self.window.host_data[target] = {
+            "sent": 0, "received": 0, "checks": 0,
+            "latencies": deque(maxlen=60), "latency_count": 0,
+            "latency_sum": 0.0, "min_latency": None, "max_latency": None,
+            "timeline_stats": [], "log_rows": [], "last_status": None,
+            "last_error": None, "consecutive_fails": 0, "last_down_time": "-",
+        }
+        self.window.table.setRowCount(1)
+        item = ping_monitor.SortableTableWidgetItem(target)
+        self.window.table.setItem(0, 0, item)
+        self.window._host_items[target] = item
+
+        # 1. DNS fails: removed from table
+        self.window._handle_probe_result(123, target, ProbeResult("DNS Error", error="Resolution failure", packet_sent=False))
+        self.assertEqual(self.window.table.rowCount(), 0)
+        self.assertNotIn(target, self.window._host_items)
+        self.assertEqual(self.window.dns_issues_btn.text(), "⚠ 1 DNS Issue")
+
+        # 2. DNS recovers: re-inserted into table
+        self.window._handle_probe_result(123, target, ProbeResult("Connected", 12.8, packet_sent=True))
+        self.assertEqual(self.window.table.rowCount(), 1)
+        self.assertIn(target, self.window._host_items)
+        self.assertEqual(self.window.table.item(0, 0).text(), target)
+        self.assertEqual(self.window.table.item(0, 1).text(), "Connected")
+
+        # 3. Refresh dashboard clears DNS pill
+        self.window.refresh_dashboard()
+        self.assertEqual(self.window.dns_issues_btn.text(), "0 DNS Issues")
+        self.window.stop_monitoring()
+
+    def test_footer_stats_throttled_to_dashboard_refresh(self):
+        target = "srv1.local"
+        self.window._run_id = 124
+        self.window.is_monitoring = True
+        self.window.host_data[target] = {
+            "sent": 0, "received": 0, "checks": 0,
+            "latencies": deque(maxlen=60), "latency_count": 0,
+            "latency_sum": 0.0, "min_latency": None, "max_latency": None,
+            "timeline_stats": [], "log_rows": [], "last_status": None,
+            "last_error": None, "consecutive_fails": 0, "last_down_time": "-",
+        }
+        self.window.table.setRowCount(1)
+        item = ping_monitor.SortableTableWidgetItem(target)
+        self.window.table.setItem(0, 0, item)
+        self.window._host_items[target] = item
+
+        called_count = 0
+        orig_footer = self.window.update_footer_stats
+        def mock_footer():
+            nonlocal called_count
+            called_count += 1
+            orig_footer()
+        self.window.update_footer_stats = mock_footer
+
+        # Packet result does not directly trigger update_footer_stats
+        self.window._handle_probe_result(124, target, ProbeResult("Connected", 15.0, packet_sent=True))
+        self.assertEqual(called_count, 0)
+
+        # Batch result does not directly trigger update_footer_stats
+        self.window._handle_probe_batch(124, [(target, ProbeResult("Connected", 16.0, packet_sent=True))])
+        self.assertEqual(called_count, 0)
+
+        # refresh_dashboard triggers update_footer_stats
+        self.window.refresh_dashboard()
+        self.assertEqual(called_count, 1)
+
+        self.window.stop_monitoring()
+
 
 if __name__ == "__main__":
     unittest.main()

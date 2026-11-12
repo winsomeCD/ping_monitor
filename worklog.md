@@ -4,6 +4,33 @@ This document provides a comprehensive analysis of the codebase in `ping_monitor
 
 ---
 
+## Recent Updates (2026-11-11) — Dynamic DNS Recovery & GUI Event Loop Throttling
+
+### User Request
+Review the `ping_monitor` codebase using Ponytail and fix issues identical to `fping_linux`:
+1. Implement dynamic background retry and table restoration for hosts recovering from DNS resolution errors.
+2. Eliminate UI thread freezing under high host counts by throttling footer/KPI statistics recalculations to the periodic 1-second dashboard timer.
+
+### Improvements Implemented
+1. **Dynamic DNS Recovery Loop (`probes.py`)**:
+   - `_monitor_target`: When a host fails DNS resolution, it is added to `self._failed_dns_targets`.
+   - `_retry_failed_dns_loop`: Periodically re-attempts DNS lookups for unresolved targets in the background. On successful resolution, it restarts `_monitor_target` for the recovered target.
+   - Clean task lifecycle cancellation in `finally:`.
+2. **Table Restoration & DNS Pill Sync (`ping_monitor.py`)**:
+   - `update_row`: Re-inserts recovered hosts into the live table if previously removed due to `DNS Error`.
+   - `_process_single_result`: Syncs `data["had_dns_error"]` and automatically updates the DNS pill badge upon recovery.
+3. **GUI Event Loop Throttling (`ping_monitor.py`)**:
+   - Removed unthrottled `self.update_footer_stats()` calls from raw packet arrivals (`_handle_probe_result` and `_handle_probe_batch`).
+   - Summary statistics and KPI cards now update once per second via `refresh_dashboard()`, preventing UI lockups on fleets of 100+ hosts.
+
+### Verification
+- Added automated regression tests in `tests/test_ping_monitor.py`:
+  * `test_dns_error_host_recovery_reinserts_into_table`
+  * `test_footer_stats_throttled_to_dashboard_refresh`
+- All 56 unit tests passed in 2.39s.
+
+---
+
 ## 1. Project Overview & Component Inventory
 
 | File | Purpose / Responsibility | Key Classes & Functions |

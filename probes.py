@@ -478,6 +478,7 @@ class ProbeTask(QRunnable):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._async_stop_event: asyncio.Event | None = None
         self._result_queue: asyncio.Queue | None = None
+        self._failed_dns_targets: set[str] = set()
 
     def request_stop(self):
         self._stop_requested.set()
@@ -536,6 +537,7 @@ class ProbeTask(QRunnable):
                             dest_ip = await self._dns_resolver.resolve(target)
                         except NameLookupError:
                             result = ProbeResult("DNS Error", error=str(error), packet_sent=False)
+                            self._failed_dns_targets.add(target)
                             if self._async_stop_event.is_set():
                                 return
                             await self._emit_result(target, result)
@@ -572,6 +574,31 @@ class ProbeTask(QRunnable):
                 try:
                     await asyncio.wait_for(self._async_stop_event.wait(), timeout=delay)
                 except asyncio.TimeoutError:
+                    pass
+
+    async def _retry_failed_dns_loop(self):
+        """Periodically re-attempt DNS resolution for targets that failed resolution."""
+        retry_interval = max(3.0, min(10.0, self.interval * 3))
+        while not self._async_stop_event.is_set():
+            try:
+                await asyncio.wait_for(self._async_stop_event.wait(), timeout=retry_interval)
+                break
+            except asyncio.TimeoutError:
+                pass
+
+            if not self._failed_dns_targets:
+                continue
+
+            for target in list(self._failed_dns_targets):
+                if self._async_stop_event.is_set():
+                    break
+                try:
+                    self._dns_resolver._negative_cache.pop(target, None)
+                    dest_ip = await self._dns_resolver.resolve(target)
+                    if dest_ip:
+                        self._failed_dns_targets.discard(target)
+                        asyncio.create_task(self._monitor_target(target))
+                except Exception:
                     pass
 
     async def _run(self):
@@ -620,6 +647,7 @@ class ProbeTask(QRunnable):
                 else 0.0
             )
 
+            retry_task = asyncio.create_task(self._retry_failed_dns_loop())
             try:
                 tasks = [
                     self._monitor_target(target, initial_delay=idx * stagger_step)
@@ -627,6 +655,9 @@ class ProbeTask(QRunnable):
                 ]
                 await asyncio.gather(*tasks)
             finally:
+                if not retry_task.done():
+                    retry_task.cancel()
+                    await asyncio.gather(retry_task, return_exceptions=True)
                 if self._icmp_session is not None:
                     self._icmp_session.close()
                     self._icmp_session = None
