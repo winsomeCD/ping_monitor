@@ -1020,17 +1020,17 @@ class MetricCard(QFrame):
         self.setFrameShape(QFrame.NoFrame)
         self.accent_color = accent_color
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(4)
+        layout.setContentsMargins(12, 5, 12, 5)
+        layout.setSpacing(1)
 
         header_row = QHBoxLayout()
         header_row.setContentsMargins(0, 0, 0, 0)
-        header_row.setSpacing(7)
+        header_row.setSpacing(5)
 
         self.indicator_dot = QLabel("●")
         self.indicator_dot.setObjectName("metricDot")
         self.indicator_dot.setTextFormat(Qt.PlainText)
-        self.indicator_dot.setStyleSheet(f"color: {accent_color}; font-size: 8px; background: transparent;")
+        self.indicator_dot.setStyleSheet(f"color: {accent_color}; font-size: 7px; background: transparent;")
         header_row.addWidget(self.indicator_dot)
 
         self.lbl_title = QLabel(title.upper())
@@ -1278,7 +1278,7 @@ class PingMonitorApp(QMainWindow):
 
         # Telemetry KPI Ribbon
         kpi_row = QHBoxLayout()
-        kpi_row.setSpacing(10)
+        kpi_row.setSpacing(8)
         self.card_fleet = MetricCard("Monitored Targets", "0 Targets", "Awaiting start", accent_color="#5e6ad2")
         self.card_reachability = MetricCard("Fleet Reachability", "100%", "0 unreachable", accent_color="#30a46c")
         self.card_latency = MetricCard("Average RTT", "—", "Min / Max —", accent_color="#57c1ff")
@@ -1657,7 +1657,7 @@ class PingMonitorApp(QMainWindow):
         QFrame#metricCard {{
             background-color: {bg_card};
             border: 1px solid {border_subtle};
-            border-radius: 10px;
+            border-radius: 8px;
         }}
         QFrame#metricCard:hover {{
             border-color: {border_highlight};
@@ -1665,21 +1665,21 @@ class PingMonitorApp(QMainWindow):
         }}
         QLabel#metricTitle {{
             color: {text_caption};
-            font-size: 10px;
+            font-size: 9px;
             font-weight: 700;
-            letter-spacing: 0.8px;
+            letter-spacing: 0.6px;
             text-transform: uppercase;
         }}
         QLabel#metricValue {{
             color: {text_main};
-            font-size: 20px;
+            font-size: 14px;
             font-weight: 700;
             font-family: "Consolas", monospace;
-            letter-spacing: -0.4px;
+            letter-spacing: -0.2px;
         }}
         QLabel#metricSub {{
             color: {text_muted};
-            font-size: 11px;
+            font-size: 10px;
         }}
         QSplitter::handle {{
             background: {border_subtle};
