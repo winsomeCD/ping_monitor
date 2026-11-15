@@ -695,7 +695,40 @@ class ProbeTask(QRunnable):
 
     async def _run_fping(self) -> bool:
         """Use fping's single paced event loop instead of one socket per host."""
-        target_count = len(self.targets)
+        resolved_hosts = await self._dns_resolver.pre_resolve_all(self.targets)
+        targets_by_address: dict[str, list[str]] = {}
+        failed_targets: set[str] = set()
+
+        for target in self.targets:
+            if self._dns_resolver.is_ip(target):
+                targets_by_address.setdefault(target, []).append(target)
+            else:
+                address = resolved_hosts.get(target)
+                if address is not None:
+                    targets_by_address.setdefault(address, []).append(target)
+                else:
+                    failed_targets.add(target)
+                    self._failed_dns_targets.add(target)
+                    await self._emit_result(
+                        target,
+                        ProbeResult("DNS Error", error=f"Could not resolve host '{target}'", packet_sent=False),
+                    )
+
+        if not targets_by_address:
+            if failed_targets:
+                retry_task = asyncio.create_task(self._retry_failed_dns_loop())
+                await self._async_stop_event.wait()
+                if not retry_task.done():
+                    retry_task.cancel()
+                await asyncio.gather(retry_task, return_exceptions=True)
+            else:
+                await self._async_stop_event.wait()
+            return True
+
+        retry_task = asyncio.create_task(self._retry_failed_dns_loop()) if failed_targets else None
+
+        unique_addresses = list(targets_by_address.keys())
+        target_count = len(unique_addresses)
         requested_period_ms = max(10, round(max(self.interval, self.timeout) * 1000))
         timeout_ms = max(1, round(self.timeout * 1000))
         gap_budget_ms = max(1, requested_period_ms // max(1, target_count))
@@ -717,11 +750,14 @@ class ProbeTask(QRunnable):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            process.stdin.write(("\n".join(self.targets) + "\n").encode())
+            process.stdin.write(("\n".join(unique_addresses) + "\n").encode())
             await process.stdin.drain()
             process.stdin.close()
             await process.stdin.wait_closed()
         except (OSError, AttributeError):
+            if retry_task is not None and not retry_task.done():
+                retry_task.cancel()
+                await asyncio.gather(retry_task, return_exceptions=True)
             return False
 
         results_seen = 0
@@ -729,22 +765,24 @@ class ProbeTask(QRunnable):
 
         async def consume_results():
             nonlocal results_seen
-            aliases = {target.casefold(): target for target in self.targets}
+            aliases = {addr.casefold(): addr for addr in targets_by_address}
             while line := await process.stdout.readline():
                 try:
                     event = json.loads(line)
                     data = event.get("resp") or event.get("timeout")
                     if not isinstance(data, dict):
                         continue
-                    target = aliases.get(str(data.get("host", "")).casefold())
-                    if target is None:
+                    raw_addr = str(data.get("host", "")).casefold()
+                    canonical_addr = aliases.get(raw_addr)
+                    if canonical_addr is None:
                         continue
                     if "resp" in event:
                         result = ProbeResult("Connected", round(float(data["rtt"]), 2))
                     else:
                         result = ProbeResult("No ICMP Reply")
                     results_seen += 1
-                    await self._emit_result(target, result)
+                    for target in targets_by_address.get(canonical_addr, []):
+                        await self._emit_result(target, result)
                 except (ValueError, TypeError, KeyError, json.JSONDecodeError):
                     continue
 
@@ -772,6 +810,9 @@ class ProbeTask(QRunnable):
         await asyncio.gather(reader_task, return_exceptions=True)
         stop_task.cancel()
         await asyncio.gather(stop_task, return_exceptions=True)
+        if retry_task is not None and not retry_task.done():
+            retry_task.cancel()
+            await asyncio.gather(retry_task, return_exceptions=True)
         stderr = (await stderr_task).decode(errors="replace").strip()
 
         if results_seen == 0 and not self._async_stop_event.is_set():
