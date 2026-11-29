@@ -828,6 +828,42 @@ class PingMonitorAppTests(unittest.TestCase):
 
         self.window.stop_monitoring()
 
+    def test_all_tables_have_interactive_resizable_columns(self):
+        from PySide6.QtWidgets import QHeaderView
+
+        for tbl_name, tbl in (
+            ("live telemetry table", self.window.table),
+            ("down hosts table", self.window.down_table),
+        ):
+            hdr = tbl.horizontalHeader()
+            for col in range(tbl.columnCount()):
+                self.assertEqual(
+                    hdr.sectionResizeMode(col),
+                    QHeaderView.Interactive,
+                    f"{tbl_name} col {col} should be user-adjustable (Interactive)",
+                )
+            hdr.resizeSection(0, 295)
+            self.assertEqual(tbl.columnWidth(0), 295)
+
+        self.window.refresh_dashboard()
+        self.assertEqual(self.window.table.columnWidth(0), 295)
+        self.assertEqual(self.window.down_table.columnWidth(0), 295)
+
+        dns_dlg = ping_monitor.DNSIssuesDialog(
+            [("bad.example.invalid", {"last_status": "DNS Error", "dns_errors": 2, "last_failed": "12:00:00"})],
+            dark=True,
+        )
+        dns_hdr = dns_dlg.table.horizontalHeader()
+        for col in range(dns_dlg.table.columnCount()):
+            self.assertEqual(
+                dns_hdr.sectionResizeMode(col),
+                QHeaderView.Interactive,
+                f"DNSIssuesDialog.table col {col} should be user-adjustable (Interactive)",
+            )
+        dns_hdr.resizeSection(1, 180)
+        self.assertEqual(dns_dlg.table.columnWidth(1), 180)
+        dns_dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()
