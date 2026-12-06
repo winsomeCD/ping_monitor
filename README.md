@@ -13,9 +13,8 @@ Multi-host ICMP reachability and latency dashboard built with **PySide6**. Featu
 The monitor runs cross-platform on **Windows**, **Linux**, and **macOS**, automatically configuring the optimal probe engine for each environment:
 
 ### 🪟 Windows OS
-* **Engine**: Runs the high-performance **`AsyncICMPSession`** multiplexed raw socket engine.
-* **Concurrency**: Seamlessly monitors 300 to 1,000+ parallel targets with an enlarged 1MB socket buffer (`SO_RCVBUF`), eliminating the Windows raw socket broadcast bottleneck.
-* **Permissions**: Works out of the box with standard user or Administrator privileges.
+* **Engine**: Runs the high-performance **`AsyncICMPSession`** multiplexed raw socket engine (4MB `SO_RCVBUF`, `SIO_UDP_CONNRESET` protection, and automatic `127.0.0.1` loopback self-test with seamless fallback to `icmplib` if raw sockets are blocked by firewall policy).
+* **Permissions**: Works out of the box with both standard user and Administrator privileges.
 * **Command**:
   ```powershell
   python .\ping_monitor.py
@@ -23,7 +22,7 @@ The monitor runs cross-platform on **Windows**, **Linux**, and **macOS**, automa
 
 ### 🐧 Linux OS
 * **Dual-Engine Architecture**:
-  1. **Native `fping` Mode (Primary)**: When `fping` (v5.5+ with `--json` support) is installed, the monitor automatically uses fping's native single-process paced event loop.
+  1. **Native `fping` Mode (Primary)**: When `fping` (v5.2+ with `--json` support) is installed, the monitor automatically uses fping's native single-process paced event loop.
      ```bash
      # Debian / Ubuntu / Mint:
      sudo apt install fping
@@ -76,7 +75,7 @@ The monitor runs cross-platform on **Windows**, **Linux**, and **macOS**, automa
 - **Theme toggle** — dark / light mode (🌙 / ☀️).
 - **Import hosts** — load from `.txt` or `.csv` (supports 500+ host lists).
 - **Config save/load** — atomically persists hosts, settings, and theme to `ping_monitor_config.json`.
-- **Timestamped secure exports** — TXT, CSV, and XLSX exports automatically include timestamped filenames (`network_report_YYYYMMDD_HHMMSS.<ext>`) to prevent overwriting, with built-in CSV formula injection (DDE) sanitization and UTF-8 BOM encoding.
+- **Timestamped secure exports** — TXT, CSV, and XLSX exports automatically include timestamped filenames (`network_report_YYYYMMDD_HHMMSS.<ext>`) and write atomically via temporary files, with built-in CSV & Excel (`openpyxl`) formula-injection neutralization and UTF-8 BOM encoding.
 - **Search / filter** — live filter on the host table placed beside telemetry controls.
 - **Log limiting** — timeline capped at 1000 entries per host.
 
@@ -184,10 +183,10 @@ Export dialogs automatically generate unique timestamped default filenames (`net
 - Summary metrics per target, DNS failure records, no-reply timeouts, and probe sequence rows
 
 ### Excel Workbook (`network_report_YYYYMMDD_HHMMSS.xlsx`)
-- **Summary Info**: Overview tab with `Report Generated` timestamp
-- **Host Details**: Metrics, summary per target, and `Report Generated` timestamp column
-- **Probe Details**: Recent probe timeline with sequence timestamps and `Report Generated` column
-- **DNS Failures**: Dedicated sheet for unresolvable targets with timestamps and root-cause details
+- **Summary Info**: Overview tab with `Generated` timestamp and aggregate metrics
+- **Host Details**: Complete per-target metrics (`Host`, `Last Status`, `Checks`, `ICMP Sent`, `ICMP Received`, `Loss %`, `Min ms`, `Max ms`, `Avg ms`, `Consecutive Failures`, `Last No Reply`)
+- **Probe Details**: Sequence-by-sequence probe timeline (`Host`, `Sequence`, `Timestamp`, `Status`, `Latency ms`, `Details`)
+- **DNS Failures** *(included when DNS errors occur)*: Dedicated sheet for unresolvable targets with detection timestamps and root-cause details
 
 ### DNS Issues Report (`dns_issues_YYYYMMDD_HHMMSS.csv`)
 - Direct export from the DNS Inspector dialog listing all unresolvable domain names, validation attempt count, error message, and timestamp
@@ -199,14 +198,16 @@ Export dialogs automatically generate unique timestamped default filenames (`net
 ```
 .
 ├── README.md                # Project documentation and architecture guide
+├── CODE_GRAPH.md            # System architecture & component graph
 ├── worklog.md               # Detailed technical analysis and changelog
 ├── ping_monitor.py          # PySide6 application and dashboard UI
-├── probes.py                # Multiplexed ICMP session & DNS caching engine
+├── core.py                  # Pure-Python telemetry state & atomic TXT/CSV/XLSX exporters (zero Qt)
+├── probes.py                # fping, AsyncICMPSession, icmplib & DNSResolver engine
 ├── ping_domains.txt         # 500-host sample import file
 ├── IP-test.txt              # Sample IP target list
 ├── requirements.txt         # Python dependencies
 └── tests/
-    ├── test_ping_monitor.py # UI and config tests
+    ├── test_ping_monitor.py # UI, import, export, and config tests
     └── test_probes.py       # Probe, multiplexing, and DNS tests
 ```
 

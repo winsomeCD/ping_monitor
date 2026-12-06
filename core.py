@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import math
+import os
+import tempfile
 import time
 from collections import deque
 from pathlib import Path
@@ -11,6 +13,7 @@ from pathlib import Path
 from probes import ProbeResult
 
 MAX_LOG_ENTRIES = 1000
+MAX_XLSX_PROBE_ROWS = 1_048_500
 VALID_STATUSES = frozenset({
     "Connected",
     "No ICMP Reply",
@@ -35,6 +38,33 @@ def sanitize_csv_cell(value: object) -> object:
     return value
 
 
+def sanitize_xlsx_cell(value: object) -> object:
+    """Neutralize formula injection in openpyxl cells while preserving None and numeric types."""
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        try:
+            float(value)
+            return value
+        except ValueError:
+            return "'" + value
+    return value
+
+
+def get_dns_detected_time(data: dict) -> str:
+    """Return the best available detection timestamp for a DNS Error host record."""
+    dns_ts = data.get("last_dns_error_time")
+    if dns_ts and dns_ts != "-":
+        return str(dns_ts)
+    for _seq, ts, st, _det in reversed(data.get("log_rows", [])):
+        if st == "DNS Error" and ts:
+            return str(ts)
+    down_ts = data.get("last_down_time")
+    if down_ts and down_ts != "-":
+        return str(down_ts)
+    return "-"
+
+
 def is_down_status(status: str | None) -> bool:
     return status in ("No ICMP Reply", "Unreachable")
 
@@ -57,6 +87,7 @@ def create_host_record(host: str, history_points: int = 60) -> dict:
         "last_error": None,
         "consecutive_fails": 0,
         "last_down_time": "-",
+        "last_dns_error_time": "-",
     }
 
 
@@ -110,10 +141,12 @@ def record_probe_result(
         log_result = (sequence, ts, "Success", latency)
     else:
         if result.packet_sent:
-            data["latencies"].append(0)
+            data["latencies"].append(None)
         data["consecutive_fails"] += 1
         if is_down_status(status):
             data["last_down_time"] = ts
+        elif status == "DNS Error":
+            data["last_dns_error_time"] = ts
         latency_text = "—"
         error_text = f" — {result.error}" if result.error else ""
         timeline = f"[{ts}] Seq {sequence}: FAILED — {status}{error_text}"
@@ -195,85 +228,116 @@ def export_summary_txt(
 ) -> Path:
     """Write human-readable 4-section performance summary TXT report."""
     out_path = Path(file_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     summary_info = build_summary_info(data_snapshot, is_monitoring=is_monitoring)
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write("=" * 70 + "\n")
-        f.write("             NETWORK PERFORMANCE SUMMARY REPORT\n")
-        f.write(f"             Generated: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-        f.write("=" * 70 + "\n\n")
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=out_path.parent,
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write("=" * 70 + "\n")
+            f.write("             NETWORK PERFORMANCE SUMMARY REPORT\n")
+            f.write(f"             Generated: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write("=" * 70 + "\n\n")
 
-        f.write("[1. SUMMARY INFO]\n")
-        f.write("-" * 50 + "\n")
-        for metric, value in summary_info.items():
-            f.write(f"{metric:<34}: {value}\n")
-        f.write("\n")
-
-        f.write("[2. HOST AGGREGATE METRICS]\n")
-        f.write("-" * 80 + "\n")
-        f.write(
-            f"{'Target Host':<20} | {'Sent':<6} | {'Recv':<6} | {'Loss %':<8} | "
-            f"{'Min':<9} | {'Max':<9} | {'Avg':<9}\n"
-        )
-        f.write("-" * 80 + "\n")
-
-        for host, data in data_snapshot.items():
-            sent, received, loss_pct, min_lat, max_lat, avg_lat = compute_host_stats(data)
-            if min_lat is None:
-                min_s, max_s, avg_s = "-", "-", "-"
-            else:
-                min_s, max_s, avg_s = f"{min_lat}ms", f"{max_lat}ms", f"{avg_lat}ms"
-            loss_text = f"{loss_pct}%" if loss_pct is not None else "n/a"
-            f.write(
-                f"{host:<20} | {sent:<6} | {received:<6} | {loss_text:<8} | "
-                f"{min_s:<9} | {max_s:<9} | {avg_s:<9}\n"
-            )
-        f.write("-" * 80 + "\n\n")
-
-        f.write("[3. TARGETS WITHOUT AN ICMP REPLY]\n")
-        f.write("-" * 50 + "\n")
-        down_now = [
-            h for h, d in data_snapshot.items() if is_down_status(d.get("last_status"))
-        ]
-        recovered_with_loss = [
-            h for h, d in data_snapshot.items()
-            if not is_down_status(d.get("last_status"))
-            and (
-                (d.get("last_down_time") and d.get("last_down_time") != "-")
-                or any(is_down_status(r[2]) for r in d.get("log_rows", []))
-            )
-        ]
-        if down_now or recovered_with_loss:
-            for h in down_now:
-                f.write(
-                    f"• {h} (last failed: {data_snapshot[h].get('last_down_time', '-')})\n"
-                )
-            for h in recovered_with_loss:
-                d = data_snapshot[h]
-                sent = d.get("sent", 0)
-                recv = d.get("received", 0)
-                loss = round((sent - recv) / sent * 100, 1) if sent else 0.0
-                f.write(
-                    f"• {h} [Recovered] (last failed: {d.get('last_down_time', '-')}, packet loss: {loss}%)\n"
-                )
-        else:
-            f.write("No target recorded an ICMP timeout. Web-service health is not tested.\n")
-        f.write("\n")
-
-        f.write("[4. DETAILED SEQUENCE TIMELINES]\n")
-        for host, data in data_snapshot.items():
-            f.write(f"\n# Stream: {host}\n")
+            f.write("[1. SUMMARY INFO]\n")
             f.write("-" * 50 + "\n")
-            if data.get("timeline_stats"):
-                for log_entry in data["timeline_stats"]:
-                    f.write(log_entry + "\n")
-            elif data.get("log_rows"):
-                for seq, ts, st, det in data["log_rows"]:
-                    if st == "Success":
-                        lat = f"{float(det):.2f} ms" if isinstance(det, (int, float)) else f"{det} ms"
-                        f.write(f"[{ts}] Seq {seq}: Success — Latency {lat}\n")
-                    else:
-                        err = f" — {det}" if det else ""
-                        f.write(f"[{ts}] Seq {seq}: FAILED — {st}{err}\n")
+            for metric, value in summary_info.items():
+                f.write(f"{metric:<34}: {value}\n")
+            f.write("\n")
+
+            f.write("[2. HOST AGGREGATE METRICS]\n")
+            f.write("-" * 80 + "\n")
+            f.write(
+                f"{'Target Host':<20} | {'Sent':<6} | {'Recv':<6} | {'Loss %':<8} | "
+                f"{'Min':<9} | {'Max':<9} | {'Avg':<9}\n"
+            )
+            f.write("-" * 80 + "\n")
+
+            for host, data in data_snapshot.items():
+                sent, received, loss_pct, min_lat, max_lat, avg_lat = compute_host_stats(data)
+                if min_lat is None:
+                    min_s, max_s, avg_s = "-", "-", "-"
+                else:
+                    min_s, max_s, avg_s = f"{min_lat}ms", f"{max_lat}ms", f"{avg_lat}ms"
+                loss_text = f"{loss_pct}%" if loss_pct is not None else "n/a"
+                f.write(
+                    f"{host:<20} | {sent:<6} | {received:<6} | {loss_text:<8} | "
+                    f"{min_s:<9} | {max_s:<9} | {avg_s:<9}\n"
+                )
+            f.write("-" * 80 + "\n\n")
+
+            f.write("[3. TARGETS WITHOUT AN ICMP REPLY]\n")
+            f.write("-" * 50 + "\n")
+            down_now = [
+                h for h, d in data_snapshot.items() if is_down_status(d.get("last_status"))
+            ]
+            prior_loss_hosts = [
+                h for h, d in data_snapshot.items()
+                if not is_down_status(d.get("last_status"))
+                and (
+                    (d.get("last_down_time") and d.get("last_down_time") != "-")
+                    or any(is_down_status(r[2]) for r in d.get("log_rows", []))
+                )
+            ]
+            if down_now or prior_loss_hosts:
+                for h in down_now:
+                    f.write(
+                        f"• {h} (last failed: {data_snapshot[h].get('last_down_time', '-')})\n"
+                    )
+                for h in prior_loss_hosts:
+                    d = data_snapshot[h]
+                    sent = d.get("sent", 0)
+                    recv = d.get("received", 0)
+                    loss = round((sent - recv) / sent * 100, 1) if sent else 0.0
+                    cur_status = d.get("last_status") or "Queued"
+                    badge = "[Recovered]" if cur_status == "Connected" else f"[Current: {cur_status}]"
+                    f.write(
+                        f"• {h} {badge} (last failed: {d.get('last_down_time', '-')}, packet loss: {loss}%)\n"
+                    )
+            else:
+                f.write("No target recorded an ICMP timeout. Web-service health is not tested.\n")
+            f.write("\n")
+
+            dns_failures = [
+                (h, d) for h, d in data_snapshot.items() if d.get("last_status") == "DNS Error"
+            ]
+            if dns_failures:
+                f.write("[4. UNRESOLVED DNS HOSTNAMES]\n")
+                f.write("-" * 50 + "\n")
+                for h, d in dns_failures:
+                    err = d.get("last_error") or "Name resolution failed"
+                    t = get_dns_detected_time(d)
+                    f.write(f"• {h:<25} | Detected: {t} | Error: {err}\n")
+                f.write("\n")
+
+            timeline_sec = 5 if dns_failures else 4
+            f.write(f"[{timeline_sec}. DETAILED SEQUENCE TIMELINES]\n")
+            for host, data in data_snapshot.items():
+                f.write(f"\n# Stream: {host}\n")
+                f.write("-" * 50 + "\n")
+                if data.get("timeline_stats"):
+                    for log_entry in data["timeline_stats"]:
+                        f.write(log_entry + "\n")
+                elif data.get("log_rows"):
+                    for seq, ts, st, det in data["log_rows"]:
+                        if st == "Success":
+                            lat = f"{float(det):.2f} ms" if isinstance(det, (int, float)) else f"{det} ms"
+                            f.write(f"[{ts}] Seq {seq}: Success — Latency {lat}\n")
+                        else:
+                            err = f" — {det}" if det else ""
+                            f.write(f"[{ts}] Seq {seq}: FAILED — {st}{err}\n")
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
     return out_path
 
 
@@ -303,24 +367,28 @@ def export_report_xlsx(
     from openpyxl.styles import Alignment, Font, PatternFill
 
     out_path = Path(file_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     summary_info = build_summary_info(data_snapshot, is_monitoring=is_monitoring)
+
+    def _append_safe(sheet, row_values: list):
+        sheet.append([sanitize_xlsx_cell(v) for v in row_values])
 
     workbook = Workbook()
     summary_sheet = workbook.active
     summary_sheet.title = "Summary Info"
     summary_sheet.merge_cells("A1:B1")
-    summary_sheet["A1"] = title
+    summary_sheet["A1"] = sanitize_xlsx_cell(title)
     summary_sheet["A1"].font = Font(size=16, bold=True, color="FFFFFF")
     summary_sheet["A1"].fill = PatternFill("solid", fgColor="17365D")
     summary_sheet["A1"].alignment = Alignment(vertical="center")
     summary_sheet.row_dimensions[1].height = 28
-    summary_sheet.append(["Generated", summary_info["Report generated"]])
-    summary_sheet.append(["Monitoring state", summary_info["Monitoring state"]])
+    _append_safe(summary_sheet, ["Generated", summary_info["Report generated"]])
+    _append_safe(summary_sheet, ["Monitoring state", summary_info["Monitoring state"]])
     summary_sheet.append([])
     summary_sheet.append(["Metric", "Value"])
     for metric, value in summary_info.items():
         if metric not in {"Report generated", "Monitoring state"}:
-            summary_sheet.append([metric, value])
+            _append_safe(summary_sheet, [metric, value])
     _style_workbook_table(summary_sheet, header_row=4)
     summary_sheet.column_dimensions["A"].width = 34
     summary_sheet.column_dimensions["B"].width = 24
@@ -333,7 +401,7 @@ def export_report_xlsx(
     ])
     for host, data in data_snapshot.items():
         sent, received, loss, minimum, maximum, average = compute_host_stats(data)
-        host_sheet.append([
+        _append_safe(host_sheet, [
             host, data.get("last_status") or "Awaiting first result",
             data.get("checks", sent), sent, received,
             loss if loss is not None else "N/A",
@@ -351,103 +419,167 @@ def export_report_xlsx(
 
     probe_sheet = workbook.create_sheet("Probe Details")
     probe_sheet.append(["Host", "Sequence", "Timestamp", "Status", "Latency ms", "Details"])
+    probe_row_count = 1
+    truncated = False
     for host, data in data_snapshot.items():
         for sequence, timestamp, status, details in data.get("log_rows", []):
+            if probe_row_count >= MAX_XLSX_PROBE_ROWS:
+                truncated = True
+                break
             probe_details = "" if status == "Success" else (
                 details or ("No ICMP reply before timeout" if is_down_status(status) else "")
             )
-            probe_sheet.append([
+            _append_safe(probe_sheet, [
                 host, sequence, timestamp,
                 "Connected" if status == "Success" else status,
                 details if status == "Success" else None,
                 probe_details,
             ])
+            probe_row_count += 1
+        if truncated:
+            break
+    if truncated:
+        _append_safe(probe_sheet, [
+            "[TRUNCATED]", None, time.strftime("%Y-%m-%d %H:%M:%S"),
+            "Info", None, f"Probe log capped at {MAX_XLSX_PROBE_ROWS} rows due to Excel worksheet limit.",
+        ])
     _style_workbook_table(probe_sheet)
     for column, width in {"A": 30, "B": 12, "C": 22, "D": 24, "E": 16, "F": 50}.items():
         probe_sheet.column_dimensions[column].width = width
 
-    workbook.save(out_path)
+    dns_failures = [
+        (host, data) for host, data in data_snapshot.items() if data.get("last_status") == "DNS Error"
+    ]
+    if dns_failures:
+        dns_sheet = workbook.create_sheet("DNS Failures")
+        dns_sheet.append(["Target Hostname", "Status", "Detected At", "Error Details"])
+        for host, data in dns_failures:
+            _append_safe(dns_sheet, [
+                host,
+                "DNS Error",
+                get_dns_detected_time(data),
+                data.get("last_error") or "Name resolution failed",
+            ])
+        _style_workbook_table(dns_sheet)
+        dns_sheet.column_dimensions["A"].width = 30
+        dns_sheet.column_dimensions["B"].width = 16
+        dns_sheet.column_dimensions["C"].width = 22
+        dns_sheet.column_dimensions["D"].width = 50
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=out_path.parent,
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+        workbook.save(tmp_path)
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
     return out_path
 
 
 def export_report_csv(data_snapshot: dict, file_path: str | Path) -> Path:
     """Export DDE-sanitized CSV report with Summary, No ICMP Reply, DNS Failures, and Probe sections."""
     out_path = Path(file_path)
-    with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
-        fieldnames = [
-            "Section", "Host", "Sequence", "Status", "Sent", "Received",
-            "Loss_Pct", "Latency_ms", "Min_ms", "Max_ms", "Avg_ms",
-            "Consecutive_Fails", "Last_Down_At", "Timestamp", "Details",
-        ]
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            newline="",
+            encoding="utf-8-sig",
+            dir=out_path.parent,
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            fieldnames = [
+                "Section", "Host", "Sequence", "Status", "Sent", "Received",
+                "Loss_Pct", "Latency_ms", "Min_ms", "Max_ms", "Avg_ms",
+                "Consecutive_Fails", "Last_Down_At", "Timestamp", "Details",
+            ]
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
 
-        def write_sanitized_row(row_dict):
-            writer.writerow({k: sanitize_csv_cell(v) for k, v in row_dict.items()})
+            def write_sanitized_row(row_dict):
+                writer.writerow({k: sanitize_csv_cell(v) for k, v in row_dict.items()})
 
-        generated = time.strftime("%Y-%m-%d %H:%M:%S")
-        for host, data in data_snapshot.items():
-            sent, received, loss_pct, min_lat, max_lat, avg_lat = compute_host_stats(data)
-            write_sanitized_row({
-                "Section": "Summary",
-                "Host": host,
-                "Status": data.get("last_status") or "-",
-                "Sent": sent,
-                "Received": received,
-                "Loss_Pct": loss_pct if loss_pct is not None else "",
-                "Min_ms": min_lat if min_lat is not None else "",
-                "Max_ms": max_lat if max_lat is not None else "",
-                "Avg_ms": avg_lat if avg_lat is not None else "",
-                "Consecutive_Fails": data.get("consecutive_fails", 0),
-                "Last_Down_At": data.get("last_down_time", "-"),
-                "Timestamp": generated,
-            })
-            had_no_reply = (
-                is_down_status(data.get("last_status"))
-                or (data.get("last_down_time") and data.get("last_down_time") != "-")
-                or any(is_down_status(r[2]) for r in data.get("log_rows", []))
-            )
-            if had_no_reply:
-                is_currently_down = is_down_status(data.get("last_status"))
-                status_val = (
-                    data.get("last_status")
-                    if is_currently_down
-                    else "No ICMP Reply (Recovered)"
-                )
-                details_val = (
-                    data.get("last_error")
-                    or ("Host currently down" if is_currently_down else "Host recovered after packet loss")
-                )
+            generated = time.strftime("%Y-%m-%d %H:%M:%S")
+            for host, data in data_snapshot.items():
+                sent, received, loss_pct, min_lat, max_lat, avg_lat = compute_host_stats(data)
                 write_sanitized_row({
-                    "Section": "No ICMP Reply",
+                    "Section": "Summary",
                     "Host": host,
-                    "Status": status_val,
-                    "Consecutive_Fails": data.get("consecutive_fails", 0),
-                    "Last_Down_At": data.get("last_down_time", "-"),
-                    "Details": details_val,
-                })
-            if data.get("last_status") == "DNS Error":
-                write_sanitized_row({
-                    "Section": "DNS Failures",
-                    "Host": host,
-                    "Status": "DNS Error",
+                    "Status": data.get("last_status") or "-",
+                    "Sent": sent,
+                    "Received": received,
+                    "Loss_Pct": loss_pct if loss_pct is not None else "",
+                    "Min_ms": min_lat if min_lat is not None else "",
+                    "Max_ms": max_lat if max_lat is not None else "",
+                    "Avg_ms": avg_lat if avg_lat is not None else "",
                     "Consecutive_Fails": data.get("consecutive_fails", 0),
                     "Last_Down_At": data.get("last_down_time", "-"),
                     "Timestamp": generated,
-                    "Details": data.get("last_error") or "Name resolution failed",
                 })
-            for sequence, timestamp, status, details in data.get("log_rows", []):
-                probe_details = "" if status == "Success" else (
-                    details or ("No ICMP reply before timeout" if is_down_status(status) else "")
+                had_no_reply = (
+                    is_down_status(data.get("last_status"))
+                    or (data.get("last_down_time") and data.get("last_down_time") != "-")
+                    or any(is_down_status(r[2]) for r in data.get("log_rows", []))
                 )
-                write_sanitized_row({
-                    "Section": "Probe",
-                    "Host": host,
-                    "Sequence": sequence,
-                    "Status": status,
-                    "Latency_ms": details if status == "Success" else "",
-                    "Timestamp": timestamp,
-                    "Details": probe_details,
-                })
+                if had_no_reply:
+                    cur_status = data.get("last_status")
+                    is_currently_down = is_down_status(cur_status)
+                    if is_currently_down:
+                        status_val = cur_status
+                        details_val = data.get("last_error") or "Host currently down"
+                    elif cur_status == "Connected":
+                        status_val = "No ICMP Reply (Recovered)"
+                        details_val = data.get("last_error") or "Host recovered after packet loss"
+                    else:
+                        status_val = f"Prior No ICMP Reply ({cur_status or 'Queued'})"
+                        details_val = data.get("last_error") or f"Prior ICMP timeout; current status: {cur_status or 'Queued'}"
+                    write_sanitized_row({
+                        "Section": "No ICMP Reply",
+                        "Host": host,
+                        "Status": status_val,
+                        "Consecutive_Fails": data.get("consecutive_fails", 0),
+                        "Last_Down_At": data.get("last_down_time", "-"),
+                        "Details": details_val,
+                    })
+                if data.get("last_status") == "DNS Error":
+                    write_sanitized_row({
+                        "Section": "DNS Failures",
+                        "Host": host,
+                        "Status": "DNS Error",
+                        "Consecutive_Fails": data.get("consecutive_fails", 0),
+                        "Last_Down_At": get_dns_detected_time(data),
+                        "Timestamp": generated,
+                        "Details": data.get("last_error") or "Name resolution failed",
+                    })
+                for sequence, timestamp, status, details in data.get("log_rows", []):
+                    probe_details = "" if status == "Success" else (
+                        details or ("No ICMP reply before timeout" if is_down_status(status) else "")
+                    )
+                    write_sanitized_row({
+                        "Section": "Probe",
+                        "Host": host,
+                        "Sequence": sequence,
+                        "Status": status,
+                        "Latency_ms": details if status == "Success" else "",
+                        "Timestamp": timestamp,
+                        "Details": probe_details,
+                    })
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
     return out_path
 

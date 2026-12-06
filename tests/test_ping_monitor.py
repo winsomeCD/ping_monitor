@@ -215,7 +215,7 @@ class PingMonitorAppTests(unittest.TestCase):
         target = "recovered.example"
         self.window.host_data[target] = {
             "sent": 3, "received": 2, "checks": 3,
-            "latencies": deque([10.0, 0, 12.0], maxlen=60), "latency_count": 2,
+            "latencies": deque([10.0, None, 12.0], maxlen=60), "latency_count": 2,
             "latency_sum": 22.0, "min_latency": 10.0, "max_latency": 12.0,
             "last_status": "Connected", "last_error": None,
             "consecutive_fails": 0, "last_down_time": "2026-10-03 12:00:01",
@@ -256,7 +256,7 @@ class PingMonitorAppTests(unittest.TestCase):
         target = "recovered.example"
         self.window.host_data[target] = {
             "sent": 3, "received": 2, "checks": 3,
-            "latencies": deque([10.0, 0, 12.0], maxlen=60), "latency_count": 2,
+            "latencies": deque([10.0, None, 12.0], maxlen=60), "latency_count": 2,
             "latency_sum": 22.0, "min_latency": 10.0, "max_latency": 12.0,
             "last_status": "Connected", "last_error": None,
             "consecutive_fails": 0, "last_down_time": "2026-10-03 12:00:01",
@@ -286,7 +286,7 @@ class PingMonitorAppTests(unittest.TestCase):
         target = "recovered.example"
         self.window.host_data[target] = {
             "sent": 2, "received": 1, "checks": 2,
-            "latencies": deque([10.0, 0], maxlen=60), "latency_count": 1,
+            "latencies": deque([10.0, None], maxlen=60), "latency_count": 1,
             "latency_sum": 10.0, "min_latency": 10.0, "max_latency": 10.0,
             "last_status": "Connected", "last_error": None,
             "consecutive_fails": 0, "last_down_time": "2026-10-03 12:00:01",
@@ -583,7 +583,7 @@ class PingMonitorAppTests(unittest.TestCase):
             },
             "good2.example": {
                 "sent": 1, "received": 0, "checks": 1,
-                "latencies": deque([0], maxlen=60), "latency_count": 0,
+                "latencies": deque([None], maxlen=60), "latency_count": 0,
                 "latency_sum": 0.0, "min_latency": None, "max_latency": None,
                 "timeline_stats": [], "log_rows": [], "last_status": "No ICMP Reply",
                 "last_error": None, "consecutive_fails": 1, "last_down_time": "-",
@@ -863,6 +863,80 @@ class PingMonitorAppTests(unittest.TestCase):
         dns_hdr.resizeSection(1, 180)
         self.assertEqual(dns_dlg.table.columnWidth(1), 180)
         dns_dlg.close()
+
+    def test_zero_ms_localhost_and_none_loss_sentinel_in_chart_and_dialog(self):
+        from core import create_host_record, record_probe_result
+
+        rec = create_host_record("127.0.0.1")
+        record_probe_result(rec, ProbeResult("Connected", 0.0))
+        record_probe_result(rec, ProbeResult("No ICMP Reply", None))
+        record_probe_result(rec, ProbeResult("Connected", 0.0))
+        self.assertEqual(list(rec["latencies"]), [0.0, None, 0.0])
+
+        self.window.host_data = {"127.0.0.1": rec}
+        self.window.refresh_dashboard()
+        self.window.chart.repaint()
+        self.application.processEvents()
+
+        dlg = ping_monitor.HostDetailDialog("127.0.0.1", rec, dark=True)
+        dlg.show()
+        self.application.processEvents()
+        self.assertEqual(dlg._stat_val_labels["Min Latency"].text(), "0.00 ms")
+        self.assertEqual(dlg._stat_val_labels["Recent Samples"].text(), "2")
+        self.assertTrue(dlg.down_banner.isVisible())
+        dlg.close()
+
+    def test_down_table_live_sort_preserves_each_host_cells(self):
+        from core import create_host_record, record_probe_result
+
+        self.window.hosts = ["z-edge.example", "a-edge.example"]
+        self.window.host_data = {h: create_host_record(h) for h in self.window.hosts}
+        record_probe_result(self.window.host_data["z-edge.example"], ProbeResult("No ICMP Reply"), timestamp="2026-12-05 09:00:01")
+        record_probe_result(self.window.host_data["a-edge.example"], ProbeResult("Unreachable"), timestamp="2026-12-05 09:00:02")
+        self.window.refresh_dashboard()
+
+        rows = {
+            self.window.down_table.item(r, 0).text(): [self.window.down_table.item(r, c).text() for c in range(5)]
+            for r in range(self.window.down_table.rowCount())
+        }
+        self.assertEqual(rows["a-edge.example"][1], "Unreachable")
+        self.assertEqual(rows["a-edge.example"][4], "2026-12-05 09:00:02")
+        self.assertEqual(rows["z-edge.example"][1], "No ICMP Reply")
+        self.assertEqual(rows["z-edge.example"][4], "2026-12-05 09:00:01")
+
+    def test_csv_import_wikipedia_and_description_columns(self):
+        csv1 = Path(self.temporary_directory.name) / "no_header.csv"
+        csv1.write_text("wikipedia.org,1.1.1.1\npip.pypa.io,8.8.8.8\n", encoding="utf-8")
+        self.window.host_entry.clear()
+        self.window._open_file_dialog = lambda *a, **kw: str(csv1)
+        self.window.import_hosts_from_file()
+        self.assertEqual(self.window.host_entry.text(), "wikipedia.org, 1.1.1.1, pip.pypa.io, 8.8.8.8")
+
+        csv2 = Path(self.temporary_directory.name) / "with_desc.csv"
+        csv2.write_text("Description,Hostname\nVIP Gateway,gw01.corp\n", encoding="utf-8")
+        self.window.host_entry.clear()
+        self.window._open_file_dialog = lambda *a, **kw: str(csv2)
+        self.window.import_hosts_from_file()
+        self.assertEqual(self.window.host_entry.text(), "gw01.corp")
+
+    def test_xlsx_formula_sanitization_and_conditional_dns_sheet(self):
+        from core import create_host_record, export_report_xlsx, record_probe_result
+
+        rec_ok = create_host_record("1.1.1.1")
+        record_probe_result(rec_ok, ProbeResult("Connected", 8.5), timestamp="2026-12-05 10:00:00")
+        rec_dns = create_host_record("bad.invalid")
+        record_probe_result(
+            rec_dns,
+            ProbeResult("DNS Error", error="=cmd|'/C calc'!A0", packet_sent=False),
+            timestamp="2026-12-05 10:00:04",
+        )
+        out_xlsx = Path(self.temporary_directory.name) / "dns_formula.xlsx"
+        export_report_xlsx({"1.1.1.1": rec_ok, "bad.invalid": rec_dns}, out_xlsx)
+        wb = load_workbook(out_xlsx, data_only=False)
+        self.assertEqual(wb.sheetnames, ["Summary Info", "Host Details", "Probe Details", "DNS Failures"])
+        dns_rows = list(wb["DNS Failures"].iter_rows(values_only=True))
+        self.assertEqual(dns_rows[1][2], "2026-12-05 10:00:04")
+        self.assertTrue(str(dns_rows[1][3]).startswith("'="))
 
 
 if __name__ == "__main__":

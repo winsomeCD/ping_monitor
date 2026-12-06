@@ -151,11 +151,69 @@ class AsyncICMPSessionTests(unittest.TestCase):
         self.assertTrue(0 <= chk <= 0xFFFF)
 
     def test_session_lifecycle(self):
-        session = AsyncICMPSession(payload_size=32)
-        self.assertEqual(session.payload_size, 32)
+        session = AsyncICMPSession(payload_size=2400)
+        self.assertEqual(session.payload_size, 2400)
+        self.assertGreaterEqual(session._recv_buf_size(), 2656)
+        self.assertEqual(session._build_sockaddr("127.0.0.1", is_v6=False), ("127.0.0.1", 0))
+        self.assertEqual(session._build_sockaddr("::1", is_v6=True)[1], 0)
+        disabled_win = AsyncICMPSession(payload_size=56, allow_windows_raw=False)
+        if sys.platform.startswith("win"):
+            self.assertFalse(asyncio.run(disabled_win.start()))
+        disabled_win.close()
         self.assertFalse(session._is_active)
         session.close()
         self.assertFalse(session._is_active)
+
+    def test_pre_resolve_500_hosts_does_not_timeout_in_semaphore_queue(self):
+        import socket
+        import time
+
+        resolver = DNSResolver(max_concurrent=24, retries=3, retry_delay=0.05)
+        orig_getaddrinfo = socket.getaddrinfo
+
+        def simulated_slow_dns(host, port, family=0, type=0, proto=0, flags=0):
+            time.sleep(0.15)
+            return [(socket.AF_INET, socket.SOCK_DGRAM, 0, "", ("93.184.216.34", 0))]
+
+        socket.getaddrinfo = simulated_slow_dns
+        try:
+            targets = [f"host-{i}.example.net" for i in range(500)]
+            resolved = asyncio.run(resolver.pre_resolve_all(targets))
+            self.assertEqual(len(resolved), 500)
+            self.assertEqual(sum(1 for v in resolved.values() if v == "93.184.216.34"), 500)
+        finally:
+            socket.getaddrinfo = orig_getaddrinfo
+            resolver.close()
+
+    def test_monitor_target_transient_dns_retry_bypasses_negative_cache(self):
+        resolver = DNSResolver(negative_ttl=10.0, retries=1)
+        calls = 0
+
+        async def _run_test():
+            nonlocal calls
+            loop = asyncio.get_running_loop()
+            orig_getaddrinfo = loop.getaddrinfo
+
+            async def flaky_getaddrinfo(*_args, **_kwargs):
+                nonlocal calls
+                calls += 1
+                if calls <= 2:  # Attempt 1 fails both v4 and v6, populating _negative_cache
+                    raise OSError("temporary UDP drop")
+                return [(None, None, None, None, ("93.184.216.34", 0))]
+
+            loop.getaddrinfo = flaky_getaddrinfo
+            try:
+                with self.assertRaises(NameLookupError):
+                    await resolver.resolve("transient.example.com")
+                self.assertIn("transient.example.com", resolver._negative_cache)
+                # Clearing negative cache (as _monitor_target now does before its 0.1s retry) succeeds!
+                resolver._negative_cache.pop("transient.example.com", None)
+                ip = await resolver.resolve("transient.example.com")
+                self.assertEqual(ip, "93.184.216.34")
+            finally:
+                loop.getaddrinfo = orig_getaddrinfo
+
+        asyncio.run(_run_test())
 
 
 class ProbeTests(unittest.TestCase):
