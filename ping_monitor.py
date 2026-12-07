@@ -39,7 +39,6 @@ from probes import (
     ProbeResult,
     ProbeTask,
     calculate_rfc3550_jitter,
-    calculate_percentile,
     normalize_targets,
 )
 
@@ -2539,6 +2538,7 @@ class PingMonitorApp(QMainWindow):
 
         self.host_data.clear()
         self._host_items.clear()
+        self._down_host_items.clear()
         self._last_down_signature = None
         self.table.setRowCount(0)
         self.down_table.setRowCount(0)
@@ -2659,7 +2659,7 @@ class PingMonitorApp(QMainWindow):
                     QMessageBox.Warning,
                 )
 
-    def _process_single_result(self, target: str, result: ProbeResult, update_table: bool = True, trigger_sort: bool = False):
+    def _process_single_result(self, target: str, result: ProbeResult, update_table: bool = True, trigger_sort: bool = False, update_dns_badge: bool = True):
         if target not in self.host_data:
             return
         data = self.host_data[target]
@@ -2672,11 +2672,13 @@ class PingMonitorApp(QMainWindow):
             if status == "DNS Error":
                 data["had_dns_error"] = True
                 self.remove_host_row(target)
-                self.update_dns_pill()
+                if update_dns_badge:
+                    self.update_dns_pill()
             else:
                 if data.get("had_dns_error"):
                     data["had_dns_error"] = False
-                    self.update_dns_pill()
+                    if update_dns_badge:
+                        self.update_dns_pill()
                 loss_pct = (
                     round(((data["sent"] - data["received"]) / data["sent"]) * 100, 1)
                     if data["sent"] else None
@@ -2709,9 +2711,16 @@ class PingMonitorApp(QMainWindow):
             return
         if not batch:
             return
-        for item in batch:
-            if isinstance(item, (tuple, list)) and len(item) == 2:
-                self._process_single_result(item[0], item[1], update_table=True, trigger_sort=False)
+        self.table.setUpdatesEnabled(False)
+        try:
+            for item in batch:
+                if isinstance(item, (tuple, list)) and len(item) == 2:
+                    self._process_single_result(
+                        item[0], item[1], update_table=True, trigger_sort=False, update_dns_badge=False
+                    )
+        finally:
+            self.table.setUpdatesEnabled(True)
+        self.update_dns_pill()
 
     def set_controls_enabled(self, enabled):
         self.host_entry.setEnabled(enabled)
@@ -3308,9 +3317,6 @@ class PingMonitorApp(QMainWindow):
                 copied["log_rows"] = list(copied["log_rows"])
             snapshot[host] = copied
         return snapshot
-
-    def _summary_info(self, data_snapshot):
-        return build_summary_info(data_snapshot, is_monitoring=self.is_monitoring)
 
     def export_report_summary(self):
         if not self.host_data:

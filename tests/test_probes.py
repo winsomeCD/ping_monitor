@@ -346,6 +346,80 @@ class ProbeTests(unittest.TestCase):
         # 1 pre-resolve call + 1 initial monitor attempt + 1 retry = 3 resolve calls
         self.assertEqual(resolve_mock.await_count, 3)
 
+    def test_async_icmp_session_processes_v4_and_v6_packets(self):
+        import asyncio
+        import struct
+        from probes import AsyncICMPSession
+
+        async def _run():
+            loop = asyncio.get_running_loop()
+            sess = AsyncICMPSession(payload_size=16)
+            sess._v4_is_dgram = False
+            sess._v6_is_dgram = False
+            sess._id = 0x1234
+
+            # IPv4 packet: IHL=5 (20 bytes) + ICMP Echo Reply (type=0, seq=7) + token
+            fut4 = loop.create_future()
+            sess._pending_v4[("192.0.2.10", 7)] = (fut4, 1.0, 0xCAFEBABE)
+            icmp4 = struct.pack("!BBHHHII", 0, 0, 0, 0x1234, 7, 0x504D4F4E, 0xCAFEBABE)
+            ip4 = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(icmp4), 0, 0, 64, 1, 0, b"\xc0\x00\x02\x0a", b"\x7f\x00\x00\x01")
+            sess._process_v4_packet(ip4 + icmp4, 1.012, "192.0.2.10")
+            self.assertTrue(fut4.done())
+            self.assertAlmostEqual(fut4.result(), 12.0, places=1)
+
+            # IPv6 packet: ICMPv6 Echo Reply (type=129, seq=9) + token
+            fut6 = loop.create_future()
+            sess._pending_v6[("2001:db8::1", 9)] = (fut6, 2.0, 0xDEADBEEF)
+            icmp6 = struct.pack("!BBHHHII", 129, 0, 0, 0x1234, 9, 0x504D4F4E, 0xDEADBEEF)
+            sess._process_v6_packet(icmp6, 2.008, "2001:0db8::1")
+            self.assertTrue(fut6.done())
+            self.assertAlmostEqual(fut6.result(), 8.0, places=1)
+
+        asyncio.run(_run())
+
+    def test_run_fping_matches_non_canonical_ipv6_targets(self):
+        import asyncio
+        from probes import ProbeEngine
+
+        async def _run():
+            emitted = []
+
+            def _on_res(target, res):
+                emitted.append((target, res.status, res.latency_ms))
+
+            eng = ProbeEngine(["2001:0db8::1"], on_result=_on_res)
+            eng._fping_executable = "fping"
+            eng._async_stop_event = asyncio.Event()
+
+            class _FakeStream:
+                def __init__(self, lines):
+                    self._lines = list(lines)
+
+                async def readline(self):
+                    return self._lines.pop(0) if self._lines else b""
+
+            class _FakeStdin:
+                def write(self, data): pass
+                async def drain(self): pass
+                def close(self): pass
+                async def wait_closed(self): pass
+
+            fake_proc = SimpleNamespace(
+                stdin=_FakeStdin(),
+                stdout=_FakeStream([b'{"resp": {"host": "2001:db8::1", "rtt": 4.25}}\n']),
+                stderr=_FakeStream([]),
+                returncode=0,
+                terminate=lambda: None,
+                kill=lambda: None,
+                wait=AsyncMock(return_value=0),
+            )
+            with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)):
+                ok = await eng._run_fping()
+            self.assertTrue(ok)
+            self.assertEqual(emitted, [("2001:0db8::1", "Connected", 4.25)])
+
+        asyncio.run(_run())
+
 
 class CoreDecouplingTests(unittest.TestCase):
     def test_core_and_probes_work_without_qt(self):

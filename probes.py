@@ -403,7 +403,7 @@ class AsyncICMPSession:
                     except (BlockingIOError, InterruptedError):
                         break
                     except OSError:
-                        continue
+                        break
             except (asyncio.CancelledError, OSError):
                 if not self._is_active or self._stop_event.is_set():
                     break
@@ -463,7 +463,7 @@ class AsyncICMPSession:
                     except (BlockingIOError, InterruptedError):
                         break
                     except OSError:
-                        continue
+                        break
             except (asyncio.CancelledError, OSError):
                 if not self._is_active or self._stop_event.is_set():
                     break
@@ -1049,6 +1049,7 @@ class ProbeEngine:
             "--timeout", str(timeout_ms),
             "--retry", "0",
         ]
+        process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *command,
@@ -1061,6 +1062,12 @@ class ProbeEngine:
             process.stdin.close()
             await process.stdin.wait_closed()
         except (OSError, AttributeError):
+            if process is not None and process.returncode is None:
+                try:
+                    process.kill()
+                    await process.wait()
+                except ProcessLookupError:
+                    pass
             return False
 
         for target in failed_targets:
@@ -1087,14 +1094,14 @@ class ProbeEngine:
 
         async def consume_results():
             nonlocal results_seen
-            aliases = {addr.casefold(): addr for addr in targets_by_address}
+            aliases = {AsyncICMPSession._norm_ip(addr): addr for addr in targets_by_address}
             while line := await process.stdout.readline():
                 try:
                     event = json.loads(line)
                     data = event.get("resp") or event.get("timeout") or event.get("unreachable")
                     if not isinstance(data, dict):
                         continue
-                    raw_addr = str(data.get("host", "")).casefold()
+                    raw_addr = AsyncICMPSession._norm_ip(str(data.get("host", "")))
                     canonical_addr = aliases.get(raw_addr)
                     if canonical_addr is None:
                         continue
