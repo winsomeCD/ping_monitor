@@ -17,7 +17,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Slot, QSize, QTimer, QPointF, QRectF, QThreadPool
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QIcon, QPainter, QPen,
-    QLinearGradient, QPainterPath, QPixmap, QFontDatabase, QKeySequence,
+    QLinearGradient, QPainterPath, QPixmap, QPolygonF, QFontDatabase, QKeySequence,
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QVBoxLayout, QHBoxLayout,
@@ -118,48 +118,94 @@ def _theme_tokens(dark: bool) -> dict[str, str]:
     }
 
 
-def _make_vector_icon(kind: str, color: str, size: int = 14) -> QIcon:
+def _make_vector_icon(kind: str, color: str, size: int = 14, disabled_color: str | None = None) -> QIcon:
     """Render a crisp high-DPI vector QIcon without relying on system emoji glyphs."""
-    pix = QPixmap(size * 2, size * 2)
-    pix.setDevicePixelRatio(2.0)
-    pix.fill(Qt.transparent)
-    painter = QPainter(pix)
-    painter.setRenderHint(QPainter.Antialiasing)
-    c = QColor(color)
-    if kind == "play":
-        path = QPainterPath()
-        path.moveTo(size * 0.28, size * 0.18)
-        path.lineTo(size * 0.82, size * 0.50)
-        path.lineTo(size * 0.28, size * 0.82)
-        path.closeSubpath()
+    def _render(hex_color: str) -> QPixmap:
+        pix = QPixmap(size * 2, size * 2)
+        pix.setDevicePixelRatio(2.0)
+        pix.fill(Qt.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.Antialiasing)
+        c = QColor(hex_color)
+        if kind == "play":
+            path = QPainterPath()
+            path.moveTo(size * 0.28, size * 0.18)
+            path.lineTo(size * 0.82, size * 0.50)
+            path.lineTo(size * 0.28, size * 0.82)
+            path.closeSubpath()
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(c))
+            painter.drawPath(path)
+        elif kind == "stop":
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(c))
+            painter.drawRoundedRect(QRectF(size * 0.22, size * 0.22, size * 0.56, size * 0.56), 2.0, 2.0)
+        elif kind == "download":
+            pen = QPen(c, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            painter.setPen(pen)
+            cx = size * 0.50
+            painter.drawLine(QPointF(cx, size * 0.16), QPointF(cx, size * 0.64))
+            painter.drawLine(QPointF(cx - size * 0.20, size * 0.46), QPointF(cx, size * 0.66))
+            painter.drawLine(QPointF(cx + size * 0.20, size * 0.46), QPointF(cx, size * 0.66))
+            painter.drawLine(QPointF(size * 0.20, size * 0.82), QPointF(size * 0.80, size * 0.82))
+        elif kind == "warning":
+            pen = QPen(c, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            painter.setPen(pen)
+            tri = QPainterPath()
+            tri.moveTo(size * 0.50, size * 0.14)
+            tri.lineTo(size * 0.88, size * 0.84)
+            tri.lineTo(size * 0.12, size * 0.84)
+            tri.closeSubpath()
+            painter.drawPath(tri)
+            painter.drawLine(QPointF(size * 0.50, size * 0.40), QPointF(size * 0.50, size * 0.60))
+            painter.drawPoint(QPointF(size * 0.50, size * 0.72))
+        painter.end()
+        return pix
+
+    icon = QIcon(_render(color))
+    if disabled_color:
+        icon.addPixmap(_render(disabled_color), QIcon.Disabled)
+    return icon
+
+
+_ARROW_ICON_CACHE: dict[tuple[str, str], str] = {}
+
+
+def _arrow_icon_url(direction: str, color: str) -> str:
+    """Return a cached PNG path URI with an anti-aliased triangle arrow for Qt QSS."""
+    key = (direction, color)
+    cached = _ARROW_ICON_CACHE.get(key)
+    if cached and os.path.exists(cached):
+        return cached
+    try:
+        out_dir = Path(tempfile.gettempdir()) / "ping_monitor_ui_icons"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"arrow_{direction}_{color.lstrip('#')}.png"
+        pix = QPixmap(16, 12)
+        pix.fill(Qt.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(c))
-        painter.drawPath(path)
-    elif kind == "stop":
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(c))
-        painter.drawRoundedRect(QRectF(size * 0.22, size * 0.22, size * 0.56, size * 0.56), 2.0, 2.0)
-    elif kind == "download":
-        pen = QPen(c, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-        painter.setPen(pen)
-        cx = size * 0.50
-        painter.drawLine(QPointF(cx, size * 0.16), QPointF(cx, size * 0.64))
-        painter.drawLine(QPointF(cx - size * 0.20, size * 0.46), QPointF(cx, size * 0.66))
-        painter.drawLine(QPointF(cx + size * 0.20, size * 0.46), QPointF(cx, size * 0.66))
-        painter.drawLine(QPointF(size * 0.20, size * 0.82), QPointF(size * 0.80, size * 0.82))
-    elif kind == "warning":
-        pen = QPen(c, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-        painter.setPen(pen)
+        painter.setBrush(QBrush(QColor(color)))
         tri = QPainterPath()
-        tri.moveTo(size * 0.50, size * 0.14)
-        tri.lineTo(size * 0.88, size * 0.84)
-        tri.lineTo(size * 0.12, size * 0.84)
+        if direction == "up":
+            tri.moveTo(8.0, 2.0)
+            tri.lineTo(14.0, 10.0)
+            tri.lineTo(2.0, 10.0)
+        else:
+            tri.moveTo(2.0, 2.0)
+            tri.lineTo(14.0, 2.0)
+            tri.lineTo(8.0, 10.0)
         tri.closeSubpath()
         painter.drawPath(tri)
-        painter.drawLine(QPointF(size * 0.50, size * 0.40), QPointF(size * 0.50, size * 0.60))
-        painter.drawPoint(QPointF(size * 0.50, size * 0.72))
-    painter.end()
-    return QIcon(pix)
+        painter.end()
+        if pix.save(str(out_path), "PNG"):
+            url = out_path.as_posix()
+            _ARROW_ICON_CACHE[key] = url
+            return url
+    except OSError:
+        pass
+    return ""
 
 
 def _ensure_system_fonts():
@@ -260,30 +306,10 @@ class HostDetailDialog(QDialog):
 
         raw_status = self.data.get("last_status")
         status = raw_status if raw_status else "Queued"
-        if status == "Connected":
-            status_color = "#30a46c" if self._dark else "#18794e"
-            status_bg = "rgba(48, 164, 108, 0.12)" if self._dark else "#dcfce7"
-            status_border = "rgba(48, 164, 108, 0.35)" if self._dark else "#86efac"
-        elif status in ("Queued", "Idle"):
-            status_color = "#8a8f98" if self._dark else "#687076"
-            status_bg = "rgba(138, 143, 152, 0.12)" if self._dark else "#f1f5f9"
-            status_border = "rgba(138, 143, 152, 0.30)" if self._dark else "#cbd5e1"
-        elif status in ("No ICMP Reply", "DNS Error"):
-            status_color = "#f5a623" if self._dark else "#d97706"
-            status_bg = "rgba(245, 166, 35, 0.12)" if self._dark else "#fef3c7"
-            status_border = "rgba(245, 166, 35, 0.35)" if self._dark else "#fde68a"
-        else:
-            status_color = "#f43f5e" if self._dark else "#e11d48"
-            status_bg = "rgba(244, 63, 94, 0.12)" if self._dark else "#ffe4e6"
-            status_border = "rgba(244, 63, 94, 0.35)" if self._dark else "#fecdd3"
-
-        self.status_pill = QLabel(f"● {status}")
+        self.status_pill = QLabel()
         self.status_pill.setTextFormat(Qt.PlainText)
-        self.status_pill.setStyleSheet(
-            f"background: {status_bg}; color: {status_color}; border: 1px solid {status_border}; "
-            "border-radius: 6px; font-weight: 700; font-size: 11px; padding: 4px 12px; "
-            'font-family: "Segoe UI", system-ui, sans-serif;'
-        )
+        self._last_pill_state = None
+        self._update_status_pill(status)
         header_row.addWidget(self.status_pill)
         layout.addLayout(header_row)
 
@@ -389,11 +415,40 @@ class HostDetailDialog(QDialog):
         btn_layout.addWidget(close_btn)
         layout.addLayout(btn_layout)
 
-        self._last_pill_state = (status, self._dark)
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(1000)
         self._refresh_timer.timeout.connect(self._refresh_live_data)
         self._refresh_timer.start()
+
+    def _update_status_pill(self, status: str):
+        pill_state = (status, self._dark)
+        if self._last_pill_state == pill_state:
+            return
+        self._last_pill_state = pill_state
+        t = _theme_tokens(self._dark)
+        if status == "Connected":
+            status_color = t["status_ok"]
+            status_bg = "rgba(52, 211, 153, 0.14)" if self._dark else "#dcfce7"
+            status_border = "rgba(52, 211, 153, 0.40)" if self._dark else "#86efac"
+        elif status in ("Queued", "Idle"):
+            status_color = t["text_muted"]
+            status_bg = "rgba(155, 161, 171, 0.14)" if self._dark else "#f1f5f9"
+            status_border = "rgba(155, 161, 171, 0.35)" if self._dark else "#cbd5e1"
+        elif status in ("No ICMP Reply", "DNS Error"):
+            status_color = t["status_warn"]
+            status_bg = "rgba(251, 191, 36, 0.14)" if self._dark else "#fef3c7"
+            status_border = "rgba(251, 191, 36, 0.40)" if self._dark else "#f59e0b"
+        else:
+            status_color = t["status_err"]
+            status_bg = "rgba(251, 113, 133, 0.14)" if self._dark else "#ffe4e6"
+            status_border = "rgba(251, 113, 133, 0.40)" if self._dark else "#fda4af"
+
+        self.status_pill.setText(f"● {status}")
+        self.status_pill.setStyleSheet(
+            f"background: {status_bg}; color: {status_color}; border: 1px solid {status_border}; "
+            "border-radius: 6px; font-weight: 700; font-size: 11px; padding: 4px 12px; "
+            'font-family: "Segoe UI", system-ui, sans-serif;'
+        )
 
     def _refresh_live_data(self):
         parent = self.parent()
@@ -405,33 +460,7 @@ class HostDetailDialog(QDialog):
         self.data = live
         raw_status = self.data.get("last_status")
         status = raw_status if raw_status else "Queued"
-        pill_state = (status, self._dark)
-        if getattr(self, "_last_pill_state", None) != pill_state:
-            self._last_pill_state = pill_state
-            t = _theme_tokens(self._dark)
-            if status == "Connected":
-                status_color = t["status_ok"]
-                status_bg = "rgba(52, 211, 153, 0.14)" if self._dark else "#dcfce7"
-                status_border = "rgba(52, 211, 153, 0.40)" if self._dark else "#86efac"
-            elif status in ("Queued", "Idle"):
-                status_color = t["text_muted"]
-                status_bg = "rgba(155, 161, 171, 0.14)" if self._dark else "#f1f5f9"
-                status_border = "rgba(155, 161, 171, 0.35)" if self._dark else "#cbd5e1"
-            elif status in ("No ICMP Reply", "DNS Error"):
-                status_color = t["status_warn"]
-                status_bg = "rgba(251, 191, 36, 0.14)" if self._dark else "#fef3c7"
-                status_border = "rgba(251, 191, 36, 0.40)" if self._dark else "#f59e0b"
-            else:
-                status_color = t["status_err"]
-                status_bg = "rgba(251, 113, 133, 0.14)" if self._dark else "#ffe4e6"
-                status_border = "rgba(251, 113, 133, 0.40)" if self._dark else "#fda4af"
-
-            self.status_pill.setText(f"● {status}")
-            self.status_pill.setStyleSheet(
-                f"background: {status_bg}; color: {status_color}; border: 1px solid {status_border}; "
-                "border-radius: 6px; font-weight: 700; font-size: 11px; padding: 4px 12px; "
-                'font-family: "Segoe UI", system-ui, sans-serif;'
-            )
+        self._update_status_pill(status)
 
         sent, received, loss_pct, min_lat, max_lat, avg_lat = compute_host_stats(self.data)
         valid_latencies = [l for l in self.data.get("latencies", []) if l is not None and l >= 0]
@@ -794,9 +823,10 @@ class DNSIssuesDialog(QDialog):
                         hosts.append(item.text())
             desc = f"{len(hosts)} hostname{'s' if len(hosts) != 1 else ''}"
 
+        t = _theme_tokens(self._dark)
         if not hosts:
             self.feedback_label.setText("No hostnames to copy.")
-            self.feedback_label.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            self.feedback_label.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px;")
             return
 
         text = "\n".join(hosts)
@@ -804,7 +834,7 @@ class DNSIssuesDialog(QDialog):
         if clipboard is not None:
             clipboard.setText(text)
             self.feedback_label.setText(f"✓ Copied {desc} to clipboard")
-            self.feedback_label.setStyleSheet("color: #10b981; font-weight: 600; font-size: 11px;")
+            self.feedback_label.setStyleSheet(f"color: {t['status_ok']}; font-weight: 600; font-size: 11px;")
             QTimer.singleShot(4000, self, lambda: self.feedback_label.setText(""))
 
     def export_issues(self):
@@ -857,8 +887,9 @@ class DNSIssuesDialog(QDialog):
                         err = self.table.item(row, 2).text() if self.table.item(row, 2) else ""
                         ts = self.table.item(row, 3).text() if self.table.item(row, 3) else ""
                         f.write(f"{host:<30} | {err:<40} | {ts}\n")
+            t = _theme_tokens(self._dark)
             self.feedback_label.setText(f"✓ Exported to {Path(path).name}")
-            self.feedback_label.setStyleSheet("color: #10b981; font-weight: 600; font-size: 11px;")
+            self.feedback_label.setStyleSheet(f"color: {t['status_ok']}; font-weight: 600; font-size: 11px;")
             QTimer.singleShot(4000, self, lambda: self.feedback_label.setText(""))
         except Exception as exc:
             QMessageBox.critical(self, "Export Error", f"Failed to export DNS issues:\n{exc}")
@@ -1248,7 +1279,7 @@ class LatencyChart(QWidget):
                     grad.setColorAt(1.0, fill_bot)
                     painter.setPen(Qt.NoPen)
                     painter.setBrush(QBrush(grad))
-                    painter.drawPolygon(poly_points)
+                    painter.drawPolygon(QPolygonF(poly_points))
 
             # Draw contiguous valid segments + isolated single-point markers
             painter.setBrush(Qt.NoBrush)
@@ -1289,7 +1320,7 @@ class LatencyChart(QWidget):
                 painter.drawEllipse(last_valid_pt, 5.0 if is_selected else 4.2, 5.0 if is_selected else 4.2)
 
         # Read-only interactive hover crosshair + tooltip readout
-        if self._hover_pos is not None and plot.contains(self._hover_pos) and x_slots >= 2:
+        if self._hover_pos is not None and QRectF(plot).contains(self._hover_pos) and x_slots >= 2:
             rel_x = (self._hover_pos.x() - plot.left()) / max(1.0, plot.width())
             slot_idx = max(0, min(x_slots - 1, round(rel_x * (x_slots - 1))))
             snap_x = plot.left() + plot.width() * slot_idx / (x_slots - 1)
@@ -1310,11 +1341,11 @@ class LatencyChart(QWidget):
                     break
 
             if hover_rows:
-                box_w = 196.0
+                box_w = min(196.0, max(120.0, plot.width() - 16.0))
                 line_h = 16.0
                 box_h = 22.0 + len(hover_rows) * line_h
                 bx = snap_x + 10.0 if (snap_x + 10.0 + box_w) <= plot.right() else snap_x - box_w - 10.0
-                bx = max(plot.left() + 4.0, bx)
+                bx = max(plot.left() + 4.0, min(bx, plot.right() - box_w - 4.0))
                 by = plot.top() + 8.0
                 tip_rect = QRectF(bx, by, box_w, box_h)
                 tip_bg = QColor(t["bg_card"])
@@ -1598,16 +1629,19 @@ class PingMonitorApp(QMainWindow):
             width = min(1260, int(available.width() * 0.92))
             height = min(880, int(available.height() * 0.9))
             self.resize(width, height)
-            self.setMinimumSize(min(760, width), min(520, height))
+            win_w, win_h = width, height
         else:
             self.resize(1100, 740)
-            self.setMinimumSize(760, 520)
+            win_w, win_h = 1100, 740
 
         self._is_dark = True
         _ensure_system_fonts()
 
         self.build_ui()
         self.apply_style()
+        min_w = max(860, self.minimumSizeHint().width())
+        min_h = min(560, win_h)
+        self.setMinimumSize(min_w, min_h)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh_dashboard)
@@ -1743,7 +1777,7 @@ class PingMonitorApp(QMainWindow):
 
         # Row 2: Parameters & Export Actions (Compact Baseline)
         row2 = QHBoxLayout()
-        row2.setSpacing(10)
+        row2.setSpacing(6)
 
         # Payload
         pkt_box = QHBoxLayout()
@@ -1755,7 +1789,7 @@ class PingMonitorApp(QMainWindow):
         self.packet_spin.setRange(0, 65500)
         self.packet_spin.setValue(56)
         self.packet_spin.setSuffix(" B")
-        self.packet_spin.setMinimumWidth(85)
+        self.packet_spin.setMinimumWidth(76)
         self.packet_spin.setFixedHeight(28)
         self.packet_spin.setToolTip("ICMP payload size in bytes (0 to 65500).")
         pkt_box.addWidget(pkt_lbl)
@@ -1774,7 +1808,7 @@ class PingMonitorApp(QMainWindow):
         self.interval_spin.setSingleStep(0.1)
         self.interval_spin.setValue(1.0)
         self.interval_spin.setSuffix(" s")
-        self.interval_spin.setMinimumWidth(85)
+        self.interval_spin.setMinimumWidth(72)
         self.interval_spin.setFixedHeight(28)
         self.interval_spin.setToolTip("Repeat cycle interval per host.")
         int_box.addWidget(int_lbl)
@@ -1793,7 +1827,7 @@ class PingMonitorApp(QMainWindow):
         self.timeout_spin.setSingleStep(0.1)
         self.timeout_spin.setValue(2.0)
         self.timeout_spin.setSuffix(" s")
-        self.timeout_spin.setMinimumWidth(85)
+        self.timeout_spin.setMinimumWidth(72)
         self.timeout_spin.setFixedHeight(28)
         self.timeout_spin.setToolTip("Maximum wait time for each ICMP echo reply.")
         to_box.addWidget(to_lbl)
@@ -1810,7 +1844,7 @@ class PingMonitorApp(QMainWindow):
         self.history_spin.setRange(1, 10000)
         self.history_spin.setValue(60)
         self.history_spin.setSuffix(" pts")
-        self.history_spin.setMinimumWidth(85)
+        self.history_spin.setMinimumWidth(78)
         self.history_spin.setFixedHeight(28)
         self.history_spin.setToolTip("Graph telemetry sample window points.")
         win_box.addWidget(win_lbl)
@@ -1827,7 +1861,7 @@ class PingMonitorApp(QMainWindow):
         self.concurrency_spin.setRange(1, MAX_CONCURRENT_PROBES)
         self.concurrency_spin.setValue(MAX_CONCURRENT_PROBES)
         self.concurrency_spin.setSuffix(" hosts")
-        self.concurrency_spin.setMinimumWidth(95)
+        self.concurrency_spin.setMinimumWidth(94)
         self.concurrency_spin.setFixedHeight(28)
         self.concurrency_spin.setToolTip(
             f"Maximum number of simultaneous ICMP/DNS probes (application limit: {MAX_CONCURRENT_PROBES})."
@@ -1838,7 +1872,7 @@ class PingMonitorApp(QMainWindow):
 
         row2.addStretch()
 
-        # Action Buttons aligned compactly (single Export dropdown keeps Row 2 resilient down to 760px)
+        # Action Buttons aligned compactly (single Export dropdown keeps Row 2 resilient down to 860px)
         self.clear_btn = QPushButton("Clear")
         self.clear_btn.clicked.connect(self.clear_history)
         self.clear_btn.setEnabled(False)
@@ -1848,7 +1882,7 @@ class PingMonitorApp(QMainWindow):
         row2.addWidget(self.clear_btn)
 
         self.export_btn = QPushButton("Export")
-        self.export_btn.setObjectName("secondaryBtn")
+        self.export_btn.setObjectName("exportBtn")
         self.export_btn.setCursor(Qt.PointingHandCursor)
         self.export_btn.setFixedHeight(28)
         self.export_btn.setIconSize(QSize(13, 13))
@@ -1950,7 +1984,7 @@ class PingMonitorApp(QMainWindow):
         h.sectionClicked.connect(self.on_table_header_clicked)
         h.setSectionResizeMode(QHeaderView.Interactive)
         h.setStretchLastSection(True)
-        for col_idx, width in enumerate((220, 140, 75, 105, 115, 95)):
+        for col_idx, width in enumerate((340, 180, 90, 130, 130, 110)):
             self.table.setColumnWidth(col_idx, width)
             hdr_item = self.table.horizontalHeaderItem(col_idx)
             if hdr_item is not None:
@@ -2052,6 +2086,12 @@ class PingMonitorApp(QMainWindow):
             primary_pressed = "#b8252b" if dark else "#881318"
             btn_text = "Stop Monitoring"
             btn_icon = _make_vector_icon("stop", "#ffffff", 13)
+        elif self._stop_pending:
+            primary = "#d9383e" if dark else "#be2b31"
+            primary_hover = primary
+            primary_pressed = primary
+            btn_text = "Stopping…"
+            btn_icon = _make_vector_icon("stop", t["disabled_fg"], 13)
         else:
             primary = t["accent"]
             primary_hover = t["accent_hover"]
@@ -2061,7 +2101,60 @@ class PingMonitorApp(QMainWindow):
         self.start_btn.setText(btn_text)
         self.start_btn.setIcon(btn_icon)
         if hasattr(self, "export_btn"):
-            self.export_btn.setIcon(_make_vector_icon("download", t["text_main"], 13))
+            self.export_btn.setIcon(
+                _make_vector_icon("download", t["text_main"], 13, disabled_color=t["disabled_fg"])
+            )
+
+        up_norm = _arrow_icon_url("up", t["text_muted"])
+        up_hov = _arrow_icon_url("up", t["text_main"])
+        up_dis = _arrow_icon_url("up", t["disabled_fg"])
+        dn_norm = _arrow_icon_url("down", t["text_muted"])
+        dn_hov = _arrow_icon_url("down", t["text_main"])
+        dn_dis = _arrow_icon_url("down", t["disabled_fg"])
+        menu_norm = dn_hov
+        menu_dis = dn_dis
+
+        spin_arrow_qss = ""
+        if up_norm and up_hov and up_dis and dn_norm and dn_hov and dn_dis:
+            spin_arrow_qss = f"""
+        QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+            image: url("{up_norm}");
+            width: 8px;
+            height: 6px;
+        }}
+        QSpinBox::up-arrow:hover, QDoubleSpinBox::up-arrow:hover {{
+            image: url("{up_hov}");
+        }}
+        QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled {{
+            image: url("{up_dis}");
+        }}
+        QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+            image: url("{dn_norm}");
+            width: 8px;
+            height: 6px;
+        }}
+        QSpinBox::down-arrow:hover, QDoubleSpinBox::down-arrow:hover {{
+            image: url("{dn_hov}");
+        }}
+        QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled {{
+            image: url("{dn_dis}");
+        }}
+        """
+        menu_indicator_qss = ""
+        if menu_norm and menu_dis:
+            menu_indicator_qss = f"""
+        QPushButton#exportBtn::menu-indicator {{
+            subcontrol-origin: padding;
+            subcontrol-position: center right;
+            right: 7px;
+            image: url("{menu_norm}");
+            width: 8px;
+            height: 6px;
+        }}
+        QPushButton#exportBtn::menu-indicator:disabled {{
+            image: url("{menu_dis}");
+        }}
+        """
 
         qss = f"""
         QMainWindow, QWidget {{
@@ -2184,13 +2277,16 @@ class PingMonitorApp(QMainWindow):
             font-family: "Segoe UI", system-ui, sans-serif;
             font-size: 12px;
         }}
+        QSpinBox, QDoubleSpinBox {{
+            padding: 5px 20px 5px 8px;
+        }}
         QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
             border: 2px solid {t["border_focus"]};
         }}
         QSpinBox::up-button, QDoubleSpinBox::up-button {{
             subcontrol-origin: border;
             subcontrol-position: top right;
-            width: 16px;
+            width: 17px;
             border-left: 1px solid {t["border_subtle"]};
             border-bottom: 1px solid {t["border_subtle"]};
             border-top-right-radius: 6px;
@@ -2199,7 +2295,7 @@ class PingMonitorApp(QMainWindow):
         QSpinBox::down-button, QDoubleSpinBox::down-button {{
             subcontrol-origin: border;
             subcontrol-position: bottom right;
-            width: 16px;
+            width: 17px;
             border-left: 1px solid {t["border_subtle"]};
             border-bottom-right-radius: 6px;
             background: transparent;
@@ -2208,6 +2304,7 @@ class PingMonitorApp(QMainWindow):
         QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
             background: {t["bg_hover"]};
         }}
+        {spin_arrow_qss}
         QLineEdit#searchBox {{
             padding: 5px 10px;
             font-size: 12px;
@@ -2237,7 +2334,7 @@ class PingMonitorApp(QMainWindow):
             color: {t["disabled_fg"]};
             border: 1px solid {t["border_subtle"]};
         }}
-        QPushButton#secondaryBtn {{
+        QPushButton#secondaryBtn, QPushButton#exportBtn {{
             background-color: {t["bg_elevated"]};
             color: {t["text_main"]};
             border: 1px solid {t["border_subtle"]};
@@ -2246,22 +2343,21 @@ class PingMonitorApp(QMainWindow):
             font-size: 12px;
             padding: 5px 14px;
         }}
-        QPushButton#secondaryBtn::menu-indicator {{
-            subcontrol-origin: padding;
-            subcontrol-position: center right;
-            padding-right: 6px;
+        QPushButton#exportBtn {{
+            padding: 5px 24px 5px 12px;
         }}
-        QPushButton#secondaryBtn:hover {{
+        {menu_indicator_qss}
+        QPushButton#secondaryBtn:hover, QPushButton#exportBtn:hover {{
             background-color: {t["bg_hover"]};
             border-color: {t["border_highlight"]};
         }}
-        QPushButton#secondaryBtn:pressed {{
+        QPushButton#secondaryBtn:pressed, QPushButton#exportBtn:pressed {{
             background-color: {t["bg_pressed"]};
         }}
-        QPushButton#secondaryBtn:focus {{
+        QPushButton#secondaryBtn:focus, QPushButton#exportBtn:focus {{
             border: 2px solid {t["border_focus"]};
         }}
-        QPushButton#secondaryBtn:disabled {{
+        QPushButton#secondaryBtn:disabled, QPushButton#exportBtn:disabled {{
             color: {t["disabled_fg"]};
             border-color: {t["border_subtle"]};
             background-color: {t["disabled_bg"]};
@@ -2498,13 +2594,22 @@ class PingMonitorApp(QMainWindow):
     def _on_table_selection_changed(self, table: QTableWidget):
         if not hasattr(self, "chart"):
             return
+        other = self.down_table if table is self.table else self.table
         selected = table.selectionModel().selectedRows()
-        if not selected:
-            self.chart.set_selected_host(None)
+        if selected:
+            other.blockSignals(True)
+            other.clearSelection()
+            other.blockSignals(False)
+            row = selected[0].row()
+            item = table.item(row, 0)
+            self.chart.set_selected_host(item.text() if item else None)
             return
-        row = selected[0].row()
-        item = table.item(row, 0)
-        self.chart.set_selected_host(item.text() if item else None)
+        other_selected = other.selectionModel().selectedRows()
+        if other_selected:
+            other_item = other.item(other_selected[0].row(), 0)
+            self.chart.set_selected_host(other_item.text() if other_item else None)
+        else:
+            self.chart.set_selected_host(None)
 
     # ------------------------------------------------------------------ Helpers
     _is_down_status = staticmethod(is_down_status)
@@ -2544,18 +2649,18 @@ class PingMonitorApp(QMainWindow):
         box.setText(text)
         box.setIcon(icon)
         box.setStandardButtons(QMessageBox.Ok)
-        dark = self._is_dark
-        bg = "#0f1012" if dark else "#ffffff"
-        text_c = "#f7f8f8" if dark else "#191a1b"
-        btn_c = "#5e6ad2" if dark else "#4f56c0"
+        t = _theme_tokens(self._is_dark)
         box.setStyleSheet(f"""
-            QMessageBox {{ background-color: {bg}; color: {text_c}; }}
-            QLabel {{ color: {text_c}; }}
+            QMessageBox {{ background-color: {t["bg_card"]}; color: {t["text_main"]}; }}
+            QLabel {{ color: {t["text_main"]}; }}
             QPushButton {{
-                background-color: {btn_c}; color: white;
-                border: none; border-radius: 6px; padding: 6px 16px; min-width: 65px;
+                background-color: {t["accent"]}; color: #ffffff;
+                border: 1px solid transparent; border-radius: 6px; padding: 6px 16px; min-width: 65px;
                 font-weight: 600;
             }}
+            QPushButton:hover {{ background-color: {t["accent_hover"]}; }}
+            QPushButton:pressed {{ background-color: {t["accent_pressed"]}; }}
+            QPushButton:focus {{ border: 2px solid {t["border_focus"]}; }}
         """)
         box.exec()
 
@@ -2566,18 +2671,18 @@ class PingMonitorApp(QMainWindow):
         box.setIcon(QMessageBox.Question)
         box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
         box.setDefaultButton(QMessageBox.No)
-        dark = self._is_dark
-        bg = "#0f1012" if dark else "#ffffff"
-        text_c = "#f7f8f8" if dark else "#191a1b"
-        btn_c = "#5e6ad2" if dark else "#4f56c0"
+        t = _theme_tokens(self._is_dark)
         box.setStyleSheet(f"""
-            QMessageBox {{ background-color: {bg}; color: {text_c}; }}
-            QLabel {{ color: {text_c}; }}
+            QMessageBox {{ background-color: {t["bg_card"]}; color: {t["text_main"]}; }}
+            QLabel {{ color: {t["text_main"]}; }}
             QPushButton {{
-                background-color: {btn_c}; color: white;
-                border: none; border-radius: 6px; padding: 6px 16px; min-width: 65px;
+                background-color: {t["accent"]}; color: #ffffff;
+                border: 1px solid transparent; border-radius: 6px; padding: 6px 16px; min-width: 65px;
                 font-weight: 600;
             }}
+            QPushButton:hover {{ background-color: {t["accent_hover"]}; }}
+            QPushButton:pressed {{ background-color: {t["accent_pressed"]}; }}
+            QPushButton:focus {{ border: 2px solid {t["border_focus"]}; }}
         """)
         return box.exec() == QMessageBox.Yes
 
@@ -2867,6 +2972,8 @@ class PingMonitorApp(QMainWindow):
         self._last_down_signature = None
         self.table.setRowCount(0)
         self.down_table.setRowCount(0)
+        self.chart.set_selected_host(None)
+        self.chart.set_data({}, self.graph_history_points)
         self.update_dns_pill(0)
 
         self._run_id += 1
@@ -3091,21 +3198,21 @@ class PingMonitorApp(QMainWindow):
     @Slot(str, object)
     def update_row(self, host, values, trigger_sort: bool = False, sort_values: dict | None = None):
         col0_item = self._host_items.get(host)
+        dark = self._is_dark
+        t = _theme_tokens(dark)
+        text_color = QColor(t["text_main"])
         if col0_item is None:
             # Re-insert row if host was previously removed (e.g. recovering from a DNS Error)
             row = self.table.rowCount()
             self.table.insertRow(row)
             col0_item = SortableTableWidgetItem(str(values[0]))
             col0_item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            col0_item.setForeground(text_color)
             self.table.setItem(row, 0, col0_item)
             self._host_items[host] = col0_item
         row = col0_item.row()
         if row < 0:
             return
-
-        dark = self._is_dark
-        t = _theme_tokens(dark)
-        text_color = QColor(t["text_main"])
         mono_font = QFont("Consolas", 10)
         mono_font.setStyleHint(QFont.Monospace)
 

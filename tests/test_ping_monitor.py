@@ -1003,6 +1003,88 @@ class PingMonitorAppTests(unittest.TestCase):
         self.assertFalse(dlg.close_btn.isDefault())
         dlg.close()
 
+    def test_chart_mouse_hover_renders_without_type_error(self):
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QMouseEvent
+
+        chart = self.window.chart
+        chart.resize(640, 320)
+        chart.set_data(
+            {
+                "8.8.8.8": {"latencies": [10.2, 12.4, None, 11.8]},
+                "1.1.1.1": {"latencies": [8.1, 8.5, 9.0, 8.7]},
+            },
+            60,
+        )
+        chart.show()
+        self.application.processEvents()
+
+        pos = QPointF(180.5, 110.5)
+        for dark in (True, False):
+            chart.set_dark(dark)
+            ev = QMouseEvent(QMouseEvent.MouseMove, pos, pos, Qt.NoButton, Qt.NoButton, Qt.NoModifier)
+            chart.mouseMoveEvent(ev)
+            pix = chart.grab()
+            self.assertFalse(pix.isNull())
+            self.assertIsNotNone(chart._hover_pos)
+
+        from PySide6.QtCore import QEvent
+        chart.leaveEvent(QEvent(QEvent.Leave))
+        self.assertIsNone(chart._hover_pos)
+
+    def test_cross_table_selection_syncs_chart_focus_without_stale_lock(self):
+        from core import create_host_record, record_probe_result
+
+        rec_up = create_host_record("8.8.8.8")
+        record_probe_result(rec_up, ProbeResult("Connected", 12.0))
+        rec_down = create_host_record("10.0.0.99")
+        record_probe_result(rec_down, ProbeResult("No ICMP Reply"), timestamp="2026-12-12 21:00:00")
+
+        self.window.host_data = {"8.8.8.8": rec_up, "10.0.0.99": rec_down}
+        self.window.update_row("8.8.8.8", ("8.8.8.8", "Connected", "1", "12.00 ms", "0.0%", "0"))
+        self.window.refresh_dashboard()
+        self.application.processEvents()
+
+        self.window.table.selectRow(0)
+        self.application.processEvents()
+        self.assertEqual(self.window.chart._selected_host, "8.8.8.8")
+
+        self.window.down_table.selectRow(0)
+        self.application.processEvents()
+        self.assertEqual(self.window.chart._selected_host, "10.0.0.99")
+        self.assertEqual(len(self.window.table.selectionModel().selectedRows()), 0)
+
+        self.window.table.selectRow(0)
+        self.application.processEvents()
+        self.assertEqual(self.window.chart._selected_host, "8.8.8.8")
+        self.assertEqual(len(self.window.down_table.selectionModel().selectedRows()), 0)
+
+    def test_theme_toggle_during_stopping_preserves_stopping_button_text(self):
+        self.window.is_monitoring = False
+        self.window._stop_pending = True
+        self.window.start_btn.setEnabled(False)
+        self.window.apply_style()
+        self.assertEqual(self.window.start_btn.text(), "Stopping…")
+        self.assertEqual(self.window.status_pill.text(), "STOPPING")
+
+        self.window.toggle_theme()
+        self.application.processEvents()
+        self.assertEqual(self.window.start_btn.text(), "Stopping…")
+        self.assertEqual(self.window.status_pill.text(), "STOPPING")
+
+    def test_row2_controls_do_not_overlap_at_minimum_window_width(self):
+        self.window.resize(self.window.minimumSize())
+        self.window.show()
+        self.application.processEvents()
+        self.assertLess(
+            self.window.concurrency_spin.geometry().right(),
+            self.window.clear_btn.geometry().left(),
+        )
+        self.assertLess(
+            self.window.clear_btn.geometry().right(),
+            self.window.export_btn.geometry().left(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
