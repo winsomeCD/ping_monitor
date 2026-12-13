@@ -938,6 +938,71 @@ class PingMonitorAppTests(unittest.TestCase):
         self.assertEqual(dns_rows[1][2], "2026-12-05 10:00:04")
         self.assertTrue(str(dns_rows[1][3]).startswith("'="))
 
+    def test_theme_tokens_meet_wcag_aa_contrast(self):
+        def rel_luminance(hex_color: str) -> float:
+            h = hex_color.lstrip("#")
+            rgb = [int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+            lin = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+            return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+        def contrast_ratio(fg: str, bg: str) -> float:
+            l1, l2 = sorted([rel_luminance(fg), rel_luminance(bg)], reverse=True)
+            return (l1 + 0.05) / (l2 + 0.05)
+
+        for dark in (True, False):
+            t = ping_monitor._theme_tokens(dark)
+            self.assertGreaterEqual(contrast_ratio(t["text_caption"], t["bg_card"]), 4.5)
+            self.assertGreaterEqual(contrast_ratio(t["text_caption"], t["header_bg"]), 4.5)
+            self.assertGreaterEqual(contrast_ratio(t["text_muted"], t["bg_card"]), 4.5)
+            self.assertGreaterEqual(contrast_ratio(t["status_ok"], t["bg_table"]), 4.5)
+            self.assertGreaterEqual(contrast_ratio(t["status_warn"], t["bg_table"]), 4.5)
+            self.assertGreaterEqual(contrast_ratio(t["status_err"], t["bg_table"]), 4.5)
+            self.assertGreaterEqual(contrast_ratio(t["log_fg"], t["log_bg"]), 4.5)
+            self.assertGreaterEqual(contrast_ratio(t["disabled_fg"], t["disabled_bg"]), 4.5)
+
+    def test_export_dropdown_menu_syncs_enabled_state(self):
+        self.assertIsNotNone(self.window.export_btn.menu())
+        self.assertFalse(self.window.export_btn.isEnabled())
+        self.assertFalse(self.window.export_csv_action.isEnabled())
+        self.assertFalse(self.window.export_xlsx_action.isEnabled())
+        self.assertFalse(self.window.export_txt_action.isEnabled())
+
+        self.window._set_export_enabled(True)
+        self.assertTrue(self.window.export_btn.isEnabled())
+        self.assertTrue(self.window.export_csv_action.isEnabled())
+        self.assertTrue(self.window.export_xlsx_action.isEnabled())
+        self.assertTrue(self.window.export_txt_action.isEnabled())
+
+    def test_table_alignment_and_chart_selection_focus(self):
+        from core import create_host_record, record_probe_result
+
+        rec_a = create_host_record("192.168.100.254")
+        rec_b = create_host_record("10.0.0.1")
+        for val in (12.1, None, 14.3):
+            record_probe_result(rec_a, ProbeResult("Connected" if val is not None else "No ICMP Reply", val))
+            record_probe_result(rec_b, ProbeResult("Connected", 4.2))
+        self.window.host_data = {"192.168.100.254": rec_a, "10.0.0.1": rec_b}
+        self.window.update_row("192.168.100.254", ("192.168.100.254", "Connected", "3", "14.3 ms", "33.3%", "0"))
+        self.window.refresh_dashboard()
+
+        host_item = self.window.table.item(0, 0)
+        lat_item = self.window.table.item(0, 3)
+        self.assertTrue(bool(host_item.textAlignment() & Qt.AlignLeft))
+        self.assertTrue(bool(lat_item.textAlignment() & Qt.AlignRight))
+        self.assertIsNone(host_item.data(Qt.BackgroundRole))
+
+        self.window.chart.set_selected_host("192.168.100.254")
+        self.window.chart.repaint()
+        self.application.processEvents()
+        self.assertEqual(self.window.chart._selected_host, "192.168.100.254")
+
+    def test_dns_issues_dialog_focuses_search_box_not_close_default(self):
+        dlg = ping_monitor.DNSIssuesDialog([], dark=True)
+        dlg.show()
+        self.application.processEvents()
+        self.assertFalse(dlg.close_btn.isDefault())
+        dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

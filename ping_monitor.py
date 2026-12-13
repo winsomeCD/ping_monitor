@@ -14,8 +14,11 @@ import tempfile
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Slot, QTimer, QPointF, QRectF, QThreadPool
-from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QLinearGradient, QPainterPath, QFontDatabase, QKeySequence
+from PySide6.QtCore import Qt, Slot, QSize, QTimer, QPointF, QRectF, QThreadPool
+from PySide6.QtGui import (
+    QBrush, QColor, QFont, QIcon, QPainter, QPen,
+    QLinearGradient, QPainterPath, QPixmap, QFontDatabase, QKeySequence,
+)
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QVBoxLayout, QHBoxLayout,
     QGridLayout, QSplitter, QFileDialog, QAbstractItemView, QHeaderView,
@@ -44,6 +47,119 @@ from probes import (
 
 
 _NUMERIC_RE = re.compile(r"[^0-9.+-]")
+
+
+def _theme_tokens(dark: bool) -> dict[str, str]:
+    """Return WCAG 2.1 AA compliant surface, text, border, and status color tokens."""
+    if dark:
+        return {
+            "bg_main": "#15171e",
+            "bg_card": "#1c1f28",
+            "bg_elevated": "#242834",
+            "bg_hover": "#2d3242",
+            "bg_pressed": "#1a1d26",
+            "bg_input": "#191c25",
+            "bg_table": "#181a23",
+            "bg_table_alt": "#1c1f2a",
+            "header_bg": "#212530",
+            "text_main": "#f7f8f8",
+            "text_muted": "#9ba1ab",
+            "text_caption": "#949ba6",
+            "border_subtle": "rgba(255, 255, 255, 0.09)",
+            "border_highlight": "rgba(255, 255, 255, 0.22)",
+            "border_focus": "#7c87f2",
+            "grid": "rgba(255, 255, 255, 0.05)",
+            "status_ok": "#34d399",
+            "status_warn": "#fbbf24",
+            "status_err": "#fb7185",
+            "log_bg": "#0c0e14",
+            "log_fg": "#57c1ff",
+            "row_hover": "rgba(255, 255, 255, 0.05)",
+            "row_selected": "rgba(94, 106, 210, 0.28)",
+            "disabled_bg": "#181a22",
+            "disabled_fg": "#838b99",
+            "scroll_handle": "#2d3242",
+            "scroll_hover": "#434a60",
+            "accent": "#5e6ad2",
+            "accent_hover": "#717ce0",
+            "accent_pressed": "#4a55b8",
+        }
+    return {
+        "bg_main": "#f8f9fa",
+        "bg_card": "#ffffff",
+        "bg_elevated": "#f1f3f5",
+        "bg_hover": "#e5e7eb",
+        "bg_pressed": "#d8dde4",
+        "bg_input": "#ffffff",
+        "bg_table": "#ffffff",
+        "bg_table_alt": "#f8fafc",
+        "header_bg": "#f1f5f9",
+        "text_main": "#191a1b",
+        "text_muted": "#525a62",
+        "text_caption": "#5c646b",
+        "border_subtle": "rgba(15, 23, 42, 0.10)",
+        "border_highlight": "rgba(15, 23, 42, 0.22)",
+        "border_focus": "#4f56c0",
+        "grid": "rgba(15, 23, 42, 0.05)",
+        "status_ok": "#15803d",
+        "status_warn": "#b45309",
+        "status_err": "#be123c",
+        "log_bg": "#ffffff",
+        "log_fg": "#0369a1",
+        "row_hover": "rgba(15, 23, 42, 0.04)",
+        "row_selected": "rgba(79, 86, 192, 0.16)",
+        "disabled_bg": "#e2e8f0",
+        "disabled_fg": "#5c646b",
+        "scroll_handle": "#cbd5e1",
+        "scroll_hover": "#94a3b8",
+        "accent": "#4f56c0",
+        "accent_hover": "#434aa8",
+        "accent_pressed": "#383e91",
+    }
+
+
+def _make_vector_icon(kind: str, color: str, size: int = 14) -> QIcon:
+    """Render a crisp high-DPI vector QIcon without relying on system emoji glyphs."""
+    pix = QPixmap(size * 2, size * 2)
+    pix.setDevicePixelRatio(2.0)
+    pix.fill(Qt.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.Antialiasing)
+    c = QColor(color)
+    if kind == "play":
+        path = QPainterPath()
+        path.moveTo(size * 0.28, size * 0.18)
+        path.lineTo(size * 0.82, size * 0.50)
+        path.lineTo(size * 0.28, size * 0.82)
+        path.closeSubpath()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(c))
+        painter.drawPath(path)
+    elif kind == "stop":
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(c))
+        painter.drawRoundedRect(QRectF(size * 0.22, size * 0.22, size * 0.56, size * 0.56), 2.0, 2.0)
+    elif kind == "download":
+        pen = QPen(c, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen)
+        cx = size * 0.50
+        painter.drawLine(QPointF(cx, size * 0.16), QPointF(cx, size * 0.64))
+        painter.drawLine(QPointF(cx - size * 0.20, size * 0.46), QPointF(cx, size * 0.66))
+        painter.drawLine(QPointF(cx + size * 0.20, size * 0.46), QPointF(cx, size * 0.66))
+        painter.drawLine(QPointF(size * 0.20, size * 0.82), QPointF(size * 0.80, size * 0.82))
+    elif kind == "warning":
+        pen = QPen(c, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen)
+        tri = QPainterPath()
+        tri.moveTo(size * 0.50, size * 0.14)
+        tri.lineTo(size * 0.88, size * 0.84)
+        tri.lineTo(size * 0.12, size * 0.84)
+        tri.closeSubpath()
+        painter.drawPath(tri)
+        painter.drawLine(QPointF(size * 0.50, size * 0.40), QPointF(size * 0.50, size * 0.60))
+        painter.drawPoint(QPointF(size * 0.50, size * 0.72))
+    painter.end()
+    return QIcon(pix)
 
 
 def _ensure_system_fonts():
@@ -235,12 +351,18 @@ class HostDetailDialog(QDialog):
         self.down_banner.setObjectName("detailDownBanner")
         down_layout = QHBoxLayout(self.down_banner)
         down_layout.setContentsMargins(12, 8, 12, 8)
+        down_layout.setSpacing(8)
+        t_init = _theme_tokens(self._dark)
+        self.down_icon_lbl = QLabel()
+        self.down_icon_lbl.setPixmap(_make_vector_icon("warning", t_init["status_err"], 15).pixmap(15, 15))
+        self.down_icon_lbl.setFixedSize(16, 16)
+        down_layout.addWidget(self.down_icon_lbl)
         self.down_lbl = QLabel(
-            f"⚠️ Last Down Event Recorded: {self.data.get('last_down_time', '-')}"
+            f"Last Down Event Recorded: {self.data.get('last_down_time', '-')}"
         )
         self.down_lbl.setTextFormat(Qt.PlainText)
         self.down_lbl.setObjectName("detailDownLabel")
-        down_layout.addWidget(self.down_lbl)
+        down_layout.addWidget(self.down_lbl, 1)
         self.down_banner.setVisible(has_down)
         layout.addWidget(self.down_banner)
 
@@ -260,12 +382,14 @@ class HostDetailDialog(QDialog):
         btn_layout.addStretch()
         close_btn = QPushButton("Close")
         close_btn.setObjectName("secondaryBtn")
+        close_btn.setCursor(Qt.PointingHandCursor)
         close_btn.setFixedHeight(34)
         close_btn.setMinimumWidth(100)
         close_btn.clicked.connect(self.accept)
         btn_layout.addWidget(close_btn)
         layout.addLayout(btn_layout)
 
+        self._last_pill_state = (status, self._dark)
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(1000)
         self._refresh_timer.timeout.connect(self._refresh_live_data)
@@ -281,29 +405,33 @@ class HostDetailDialog(QDialog):
         self.data = live
         raw_status = self.data.get("last_status")
         status = raw_status if raw_status else "Queued"
-        if status == "Connected":
-            status_color = "#30a46c" if self._dark else "#18794e"
-            status_bg = "rgba(48, 164, 108, 0.12)" if self._dark else "#dcfce7"
-            status_border = "rgba(48, 164, 108, 0.35)" if self._dark else "#86efac"
-        elif status in ("Queued", "Idle"):
-            status_color = "#8a8f98" if self._dark else "#687076"
-            status_bg = "rgba(138, 143, 152, 0.12)" if self._dark else "#f1f5f9"
-            status_border = "rgba(138, 143, 152, 0.30)" if self._dark else "#cbd5e1"
-        elif status in ("No ICMP Reply", "DNS Error"):
-            status_color = "#f5a623" if self._dark else "#d97706"
-            status_bg = "rgba(245, 166, 35, 0.12)" if self._dark else "#fef3c7"
-            status_border = "rgba(245, 166, 35, 0.35)" if self._dark else "#fde68a"
-        else:
-            status_color = "#f43f5e" if self._dark else "#e11d48"
-            status_bg = "rgba(244, 63, 94, 0.12)" if self._dark else "#ffe4e6"
-            status_border = "rgba(244, 63, 94, 0.35)" if self._dark else "#fecdd3"
+        pill_state = (status, self._dark)
+        if getattr(self, "_last_pill_state", None) != pill_state:
+            self._last_pill_state = pill_state
+            t = _theme_tokens(self._dark)
+            if status == "Connected":
+                status_color = t["status_ok"]
+                status_bg = "rgba(52, 211, 153, 0.14)" if self._dark else "#dcfce7"
+                status_border = "rgba(52, 211, 153, 0.40)" if self._dark else "#86efac"
+            elif status in ("Queued", "Idle"):
+                status_color = t["text_muted"]
+                status_bg = "rgba(155, 161, 171, 0.14)" if self._dark else "#f1f5f9"
+                status_border = "rgba(155, 161, 171, 0.35)" if self._dark else "#cbd5e1"
+            elif status in ("No ICMP Reply", "DNS Error"):
+                status_color = t["status_warn"]
+                status_bg = "rgba(251, 191, 36, 0.14)" if self._dark else "#fef3c7"
+                status_border = "rgba(251, 191, 36, 0.40)" if self._dark else "#f59e0b"
+            else:
+                status_color = t["status_err"]
+                status_bg = "rgba(251, 113, 133, 0.14)" if self._dark else "#ffe4e6"
+                status_border = "rgba(251, 113, 133, 0.40)" if self._dark else "#fda4af"
 
-        self.status_pill.setText(f"● {status}")
-        self.status_pill.setStyleSheet(
-            f"background: {status_bg}; color: {status_color}; border: 1px solid {status_border}; "
-            "border-radius: 6px; font-weight: 700; font-size: 11px; padding: 4px 12px; "
-            'font-family: "Segoe UI", system-ui, sans-serif;'
-        )
+            self.status_pill.setText(f"● {status}")
+            self.status_pill.setStyleSheet(
+                f"background: {status_bg}; color: {status_color}; border: 1px solid {status_border}; "
+                "border-radius: 6px; font-weight: 700; font-size: 11px; padding: 4px 12px; "
+                'font-family: "Segoe UI", system-ui, sans-serif;'
+            )
 
         sent, received, loss_pct, min_lat, max_lat, avg_lat = compute_host_stats(self.data)
         valid_latencies = [l for l in self.data.get("latencies", []) if l is not None and l >= 0]
@@ -340,7 +468,7 @@ class HostDetailDialog(QDialog):
         if self.down_banner is not None:
             self.down_banner.setVisible(has_down)
             if has_down and self.down_lbl is not None:
-                self.down_lbl.setText(f"⚠️ Last Down Event Recorded: {self.data['last_down_time']}")
+                self.down_lbl.setText(f"Last Down Event Recorded: {self.data['last_down_time']}")
 
         logs = self.data.get("timeline_stats", [])
         new_text = "\n".join(logs[-50:]) if logs else "No timeline logs available."
@@ -355,27 +483,20 @@ class HostDetailDialog(QDialog):
 
     def _apply_style(self):
         dark = self._dark
-        bg = "#15171e" if dark else "#f8f9fa"
-        surface = "#1c1f28" if dark else "#ffffff"
-        cell_bg = "#242834" if dark else "#f1f3f5"
-        text = "#f7f8f8" if dark else "#191a1b"
-        muted = "#8a8f98" if dark else "#687076"
-        border = "rgba(255, 255, 255, 0.08)" if dark else "rgba(0, 0, 0, 0.08)"
-        border_highlight = "rgba(255, 255, 255, 0.18)" if dark else "rgba(0, 0, 0, 0.16)"
-        btn_bg = "#242834" if dark else "#f1f3f5"
+        t = _theme_tokens(dark)
         self.setStyleSheet(f"""
             QDialog {{
-                background-color: {bg};
-                color: {text};
+                background-color: {t["bg_main"]};
+                color: {t["text_main"]};
                 font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
             }}
             QLabel#badgeLabel {{
-                background-color: {"rgba(94, 106, 210, 0.15)" if dark else "#e0e7ff"};
-                color: {"#828fff" if dark else "#4f56c0"};
-                border: 1px solid {"rgba(94, 106, 210, 0.35)" if dark else "#c7d2fe"};
+                background-color: {"rgba(94, 106, 210, 0.18)" if dark else "#e0e7ff"};
+                color: {"#a5b4fc" if dark else "#3730a3"};
+                border: 1px solid {"rgba(124, 135, 242, 0.40)" if dark else "#a5b4fc"};
                 border-radius: 5px;
                 padding: 3px 8px;
-                font-size: 10px;
+                font-size: 11px;
                 font-weight: 700;
                 letter-spacing: 0.6px;
             }}
@@ -383,75 +504,84 @@ class HostDetailDialog(QDialog):
                 font-size: 16px;
                 font-weight: 700;
                 letter-spacing: -0.02em;
-                color: {text};
+                color: {t["text_main"]};
                 font-family: "Consolas", monospace;
                 background: transparent;
             }}
             QFrame#detailStatsFrame {{
-                background-color: {surface};
-                border: 1px solid {border};
+                background-color: {t["bg_card"]};
+                border: 1px solid {t["border_subtle"]};
                 border-radius: 10px;
             }}
             QFrame#detailStatCell {{
-                background-color: {cell_bg};
-                border: 1px solid {border};
+                background-color: {t["bg_elevated"]};
+                border: 1px solid {t["border_subtle"]};
                 border-radius: 7px;
             }}
             QLabel#detailStatLabel {{
-                color: {muted};
-                font-size: 10px;
+                color: {t["text_caption"]};
+                font-size: 11px;
                 font-weight: 600;
-                letter-spacing: 0.5px;
+                letter-spacing: 0.4px;
                 background: transparent;
             }}
             QLabel#detailStatValue {{
-                color: {text};
+                color: {t["text_main"]};
                 font-weight: 700;
-                font-size: 13px;
+                font-size: 14px;
                 font-family: "Consolas", monospace;
                 background: transparent;
             }}
             QFrame#detailDownBanner {{
-                background-color: {"rgba(244, 63, 94, 0.12)" if dark else "#ffe4e6"};
-                border: 1px solid {"rgba(244, 63, 94, 0.35)" if dark else "#fecdd3"};
+                background-color: {"rgba(251, 113, 133, 0.12)" if dark else "#ffe4e6"};
+                border: 1px solid {"rgba(251, 113, 133, 0.38)" if dark else "#fda4af"};
                 border-radius: 7px;
             }}
             QLabel#detailDownLabel {{
-                color: {"#f43f5e" if dark else "#e11d48"};
+                color: {t["status_err"]};
                 font-size: 12px;
                 font-weight: 600;
                 background: transparent;
             }}
             QLabel#sectionCaption {{
-                color: {muted};
-                font-size: 10px;
-                font-weight: 600;
+                color: {t["text_caption"]};
+                font-size: 11px;
+                font-weight: 700;
                 letter-spacing: 0.5px;
                 text-transform: uppercase;
                 background: transparent;
             }}
             QTextEdit {{
-                background-color: {"#090a0c" if dark else "#ffffff"};
-                color: {"#57c1ff" if dark else "#0284c7"};
-                border: 1px solid {border};
+                background-color: {t["log_bg"]};
+                color: {t["log_fg"]};
+                border: 1px solid {t["border_subtle"]};
                 border-radius: 7px;
                 padding: 12px;
                 font-family: "Consolas", monospace;
-                font-size: 11px;
+                font-size: 12px;
                 line-height: 1.4;
             }}
+            QTextEdit:focus {{
+                border: 2px solid {t["border_focus"]};
+            }}
             QPushButton#secondaryBtn {{
-                background-color: {btn_bg};
-                color: {text};
-                border: 1px solid {border};
+                background-color: {t["bg_elevated"]};
+                color: {t["text_main"]};
+                border: 1px solid {t["border_subtle"]};
                 border-radius: 7px;
                 font-weight: 600;
                 font-size: 12px;
                 padding: 7px 18px;
             }}
             QPushButton#secondaryBtn:hover {{
-                background-color: {"#1c1e22" if dark else "#e2e8f0"};
-                border-color: {border_highlight};
+                background-color: {t["bg_hover"]};
+                border-color: {t["border_highlight"]};
+            }}
+            QPushButton#secondaryBtn:pressed {{
+                background-color: {t["bg_pressed"]};
+            }}
+            QPushButton#secondaryBtn:focus {{
+                border: 2px solid {t["border_focus"]};
             }}
         """)
 
@@ -562,29 +692,33 @@ class DNSIssuesDialog(QDialog):
 
         self.copy_btn = QPushButton("Copy Hostnames")
         self.copy_btn.setObjectName("secondaryBtn")
+        self.copy_btn.setCursor(Qt.PointingHandCursor)
         self.copy_btn.setToolTip("Copy hostnames to clipboard (selected or all filtered)")
         self.copy_btn.clicked.connect(self.copy_hostnames)
         footer.addWidget(self.copy_btn)
 
         self.export_btn = QPushButton("Export List...")
         self.export_btn.setObjectName("secondaryBtn")
+        self.export_btn.setCursor(Qt.PointingHandCursor)
         self.export_btn.setToolTip("Save unresolved hostnames report to CSV or TXT")
         self.export_btn.clicked.connect(self.export_issues)
         footer.addWidget(self.export_btn)
 
-        close_btn = QPushButton("Close")
-        close_btn.setObjectName("primaryActionBtn")
-        close_btn.clicked.connect(self.accept)
-        close_btn.setDefault(True)
-        footer.addWidget(close_btn)
+        self.close_btn = QPushButton("Close")
+        self.close_btn.setObjectName("primaryActionBtn")
+        self.close_btn.setCursor(Qt.PointingHandCursor)
+        self.close_btn.clicked.connect(self.accept)
+        footer.addWidget(self.close_btn)
 
         layout.addLayout(footer)
+        self.search_box.setFocus()
 
     def _populate_table(self):
         self.table.setSortingEnabled(False)
         self.table.setRowCount(0)
         dark = self._dark
-        text_color = QColor("#f8fafc" if dark else "#0f172a")
+        t = _theme_tokens(dark)
+        text_color = QColor(t["text_main"])
         mono_font = QFont("Consolas", 10)
         mono_font.setStyleHint(QFont.Monospace)
 
@@ -604,12 +738,12 @@ class DNSIssuesDialog(QDialog):
             self.table.setItem(row, 0, col_host)
 
             col_status = SortableTableWidgetItem("DNS Error")
-            col_status.setForeground(QColor("#fbbf24" if dark else "#b45309"))
-            col_status.setTextAlignment(Qt.AlignCenter)
+            col_status.setForeground(QColor(t["status_warn"]))
+            col_status.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             self.table.setItem(row, 1, col_status)
 
             col_err = SortableTableWidgetItem(err_text)
-            col_err.setForeground(QColor("#94a3b8" if dark else "#64748b"))
+            col_err.setForeground(QColor(t["text_muted"]))
             col_err.setToolTip(err_text)
             col_err.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             self.table.setItem(row, 2, col_err)
@@ -617,7 +751,7 @@ class DNSIssuesDialog(QDialog):
             col_time = SortableTableWidgetItem(str(timestamp))
             col_time.setForeground(text_color)
             col_time.setFont(mono_font)
-            col_time.setTextAlignment(Qt.AlignCenter)
+            col_time.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self.table.setItem(row, 3, col_time)
 
         self.table.setSortingEnabled(True)
@@ -731,111 +865,110 @@ class DNSIssuesDialog(QDialog):
 
     def _apply_style(self):
         dark = self._dark
-        bg = "#15171e" if dark else "#f8f9fa"
-        surface = "#1c1f28" if dark else "#ffffff"
-        elevated = "#242834" if dark else "#f1f3f5"
-        text = "#f7f8f8" if dark else "#191a1b"
-        muted = "#8a8f98" if dark else "#687076"
-        border = "rgba(255, 255, 255, 0.08)" if dark else "rgba(0, 0, 0, 0.08)"
-        border_highlight = "rgba(255, 255, 255, 0.18)" if dark else "rgba(0, 0, 0, 0.16)"
-        header_bg = "#212530" if dark else "#f4f5f6"
-        grid = "rgba(255, 255, 255, 0.04)" if dark else "rgba(0, 0, 0, 0.04)"
-        primary = "#5e6ad2" if dark else "#4f56c0"
-        primary_hover = "#717ce0" if dark else "#434aa8"
+        t = _theme_tokens(dark)
 
         self.setStyleSheet(f"""
             QDialog {{
-                background-color: {bg};
-                color: {text};
+                background-color: {t["bg_main"]};
+                color: {t["text_main"]};
                 font-family: "Segoe UI", system-ui, sans-serif;
             }}
             QLabel#badgeLabel {{
-                background-color: {"rgba(245, 166, 35, 0.12)" if dark else "#fef3c7"};
-                color: {"#ffc533" if dark else "#b45309"};
-                border: 1px solid {"rgba(245, 166, 35, 0.35)" if dark else "#f59e0b"};
+                background-color: {"rgba(251, 191, 36, 0.14)" if dark else "#fef3c7"};
+                color: {t["status_warn"]};
+                border: 1px solid {"rgba(251, 191, 36, 0.40)" if dark else "#f59e0b"};
                 border-radius: 5px;
                 padding: 2px 8px;
-                font-size: 10px;
-                font-weight: 600;
+                font-size: 11px;
+                font-weight: 700;
                 letter-spacing: 0.5px;
             }}
             QLabel#dnsDialogTitle {{
                 font-size: 16px;
                 font-weight: 600;
                 letter-spacing: -0.02em;
-                color: {text};
+                color: {t["text_main"]};
             }}
             QLabel#dnsDialogSubtitle {{
-                color: {muted};
+                color: {t["text_muted"]};
                 font-size: 12px;
                 line-height: 1.4;
             }}
-            QLabel#counterLabel {{
-                color: {muted};
+            QLabel#counterLabel, QLabel#mutedLabel, QLabel#feedbackLabel {{
+                color: {t["text_muted"]};
                 font-size: 12px;
                 font-weight: 500;
             }}
-            QLabel#mutedLabel {{
-                color: {muted};
-                font-size: 12px;
-            }}
             QLineEdit {{
-                background-color: {surface};
-                color: {text};
-                border: 1px solid {border};
+                background-color: {t["bg_card"]};
+                color: {t["text_main"]};
+                border: 1px solid {t["border_subtle"]};
                 border-radius: 7px;
                 padding: 6px 10px;
                 font-size: 12px;
             }}
             QLineEdit:focus {{
-                border-color: {primary};
+                border: 2px solid {t["border_focus"]};
             }}
             QTableWidget {{
-                background-color: {surface};
-                alternate-background-color: {elevated};
-                color: {text};
-                gridline-color: {grid};
-                border: 1px solid {border};
+                background-color: {t["bg_table"]};
+                alternate-background-color: {t["bg_table_alt"]};
+                color: {t["text_main"]};
+                selection-background-color: {t["row_selected"]};
+                selection-color: {t["text_main"]};
+                gridline-color: {t["grid"]};
+                border: 1px solid {t["border_subtle"]};
                 border-radius: 8px;
-                outline: none;
+            }}
+            QTableWidget:focus {{
+                border: 2px solid {t["border_focus"]};
             }}
             QTableWidget::item {{
-                padding: 6px 8px;
+                padding: 6px 10px;
                 border: none;
                 font-family: "Consolas", monospace;
-                font-size: 11px;
+                font-size: 12px;
+            }}
+            QTableWidget::item:hover {{
+                background-color: {t["row_hover"]};
             }}
             QTableWidget::item:selected {{
-                background-color: {"#1a1c22" if dark else "#e8edf5"};
-                color: {text};
+                background-color: {t["row_selected"]};
+                color: {t["text_main"]};
             }}
             QHeaderView::section {{
-                background-color: {header_bg};
-                color: {muted};
+                background-color: {t["header_bg"]};
+                color: {t["text_muted"]};
                 border: none;
-                border-bottom: 1px solid {border};
-                padding: 6px 10px;
-                font-size: 10px;
+                border-bottom: 1px solid {t["border_subtle"]};
+                padding: 7px 10px;
+                font-size: 11px;
                 font-weight: 700;
-                letter-spacing: 0.06em;
+                letter-spacing: 0.05em;
                 text-transform: uppercase;
                 font-family: "Segoe UI", system-ui, sans-serif;
             }}
             QPushButton#secondaryBtn {{
-                background-color: {elevated};
-                color: {text};
-                border: 1px solid {border};
+                background-color: {t["bg_elevated"]};
+                color: {t["text_main"]};
+                border: 1px solid {t["border_subtle"]};
                 border-radius: 7px;
                 font-weight: 500;
                 padding: 6px 16px;
                 font-size: 12px;
             }}
             QPushButton#secondaryBtn:hover {{
-                border-color: {border_highlight};
-                background-color: {"#1c1e22" if dark else "#e2e8f0"};
+                border-color: {t["border_highlight"]};
+                background-color: {t["bg_hover"]};
+            }}
+            QPushButton#secondaryBtn:pressed {{
+                background-color: {t["bg_pressed"]};
+            }}
+            QPushButton#secondaryBtn:focus {{
+                border: 2px solid {t["border_focus"]};
             }}
             QPushButton#primaryActionBtn {{
-                background-color: {primary};
+                background-color: {t["accent"]};
                 color: #ffffff;
                 border: 1px solid {"rgba(255, 255, 255, 0.15)" if dark else "transparent"};
                 border-radius: 7px;
@@ -844,7 +977,13 @@ class DNSIssuesDialog(QDialog):
                 font-size: 12px;
             }}
             QPushButton#primaryActionBtn:hover {{
-                background-color: {primary_hover};
+                background-color: {t["accent_hover"]};
+            }}
+            QPushButton#primaryActionBtn:pressed {{
+                background-color: {t["accent_pressed"]};
+            }}
+            QPushButton#primaryActionBtn:focus {{
+                border: 2px solid {t["border_focus"]};
             }}
         """)
 
@@ -855,49 +994,50 @@ class DNSIssuesDialog(QDialog):
 class LatencyChart(QWidget):
     MAX_HOSTS = 20
     COLORS_DARK = [
-        "#5e6ad2",  # 1. Linear Lavender
-        "#57c1ff",  # 2. Raycast Cyan
-        "#30a46c",  # 3. Emerald
-        "#ffc533",  # 4. Raycast Amber
-        "#ff6161",  # 5. Raycast Crimson
-        "#c084fc",  # 6. Lilac Violet
-        "#2dd4bf",  # 7. Teal Accent
-        "#fb923c",  # 8. Vivid Tangerine
-        "#38bdf8",  # 9. Electric Sky
-        "#4ade80",  # 10. Spring Green
-        "#f472b6",  # 11. Pink
-        "#a1a1aa",  # 12. Muted Slate
-        "#00e5ff",  # 13. Cyber Cyan
-        "#fbbf24",  # 14. Warm Amber
-        "#f43f5e",  # 15. Precision Rose
-        "#e879f9",  # 16. Neon Fuchsia
-        "#818cf8",  # 17. Electric Indigo
-        "#34d399",  # 18. Fresh Mint
-        "#67e8f9",  # 19. Ice Cyan
-        "#a3e635",  # 20. Electric Lime
+        "#6e7bf2",  # 1. Indigo
+        "#38bdf8",  # 2. Sky Cyan
+        "#34d399",  # 3. Emerald
+        "#fbbf24",  # 4. Amber
+        "#fb7185",  # 5. Rose
+        "#c084fc",  # 6. Violet
+        "#2dd4bf",  # 7. Teal
+        "#fb923c",  # 8. Orange
+        "#a3e635",  # 9. Lime
+        "#f472b6",  # 10. Pink
+        "#cbd5e1",  # 11. Slate
+        "#22d3ee",  # 12. Cyan
+        "#facc15",  # 13. Gold
+        "#e879f9",  # 14. Fuchsia
+        "#4ade80",  # 15. Mint
+        "#60a5fa",  # 16. Blue
+        "#f87171",  # 17. Coral
+        "#a78bfa",  # 18. Purple
+        "#5eead4",  # 19. Seafoam
+        "#bef264",  # 20. Chartreuse
     ]
     COLORS_LIGHT = [
-        "#4f56c0",  # 1. Deep Lavender
+        "#4338ca",  # 1. Deep Indigo
         "#0284c7",  # 2. Deep Sky
-        "#059669",  # 3. Emerald
-        "#d97706",  # 4. Warm Amber
-        "#e11d48",  # 5. Precision Rose
-        "#7c3aed",  # 6. Violet
-        "#0d9488",  # 7. Teal
-        "#ea580c",  # 8. Vivid Tangerine
-        "#2563eb",  # 9. Royal Blue
-        "#16a34a",  # 10. Forest Green
-        "#db2777",  # 11. Pink
-        "#52525b",  # 12. Steel Slate
-        "#0891b2",  # 13. Deep Cyan
-        "#b45309",  # 14. Ochre Amber
-        "#be123c",  # 15. Deep Crimson
-        "#c026d3",  # 16. Fuchsia
-        "#4338ca",  # 17. Indigo
-        "#047857",  # 18. Forest Mint
-        "#0369a1",  # 19. Ocean Blue
-        "#4d7c0f",  # 20. Deep Olive
+        "#15803d",  # 3. Forest Green
+        "#b45309",  # 4. Ochre Amber
+        "#be123c",  # 5. Crimson Rose
+        "#7e22ce",  # 6. Deep Violet
+        "#0f766e",  # 7. Deep Teal
+        "#c2410c",  # 8. Burnt Orange
+        "#4d7c0f",  # 9. Olive Lime
+        "#be185d",  # 10. Deep Pink
+        "#475569",  # 11. Slate
+        "#0e7490",  # 12. Deep Cyan
+        "#a16207",  # 13. Dark Gold
+        "#a21caf",  # 14. Magenta
+        "#047857",  # 15. Emerald
+        "#1d4ed8",  # 16. Royal Blue
+        "#b91c1c",  # 17. Brick Red
+        "#6d28d9",  # 18. Purple
+        "#115e59",  # 19. Pine
+        "#3f6212",  # 20. Moss
     ]
+    LINE_STYLES = (Qt.SolidLine, Qt.DashLine, Qt.DashDotLine)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -907,19 +1047,39 @@ class LatencyChart(QWidget):
         self.total_candidates = 0
         self._host_color_map: dict[str, int] = {}
         self._next_color_idx = 0
+        self._selected_host: str | None = None
+        self._hover_pos: QPointF | None = None
+        self.setMouseTracking(True)
         self.setMinimumSize(240, 240)
 
-    def _color_for_host(self, host: str, colors: list[str]) -> QColor:
+    def _color_idx_for_host(self, host: str) -> int:
         idx = self._host_color_map.get(host)
         if idx is None:
             idx = self._next_color_idx
             self._host_color_map[host] = idx
             self._next_color_idx += 1
+        return idx
+
+    def _color_for_host(self, host: str, colors: list[str]) -> QColor:
+        idx = self._color_idx_for_host(host)
         return QColor(colors[idx % len(colors)])
+
+    def _line_style_for_host(self, host: str) -> Qt.PenStyle:
+        idx = self._color_idx_for_host(host)
+        if idx < 6:
+            return Qt.SolidLine
+        if idx < 13:
+            return Qt.DashLine
+        return Qt.DashDotLine
 
     def set_dark(self, dark: bool):
         self._dark = dark
         self.update()
+
+    def set_selected_host(self, host: str | None):
+        if host != self._selected_host:
+            self._selected_host = host
+            self.update()
 
     def set_data(self, host_data, max_points, total_candidates=None):
         self.max_points = max(1, int(max_points))
@@ -935,6 +1095,17 @@ class LatencyChart(QWidget):
         self.total_candidates = total_candidates if total_candidates is not None else len(host_data)
         self.update()
 
+    def mouseMoveEvent(self, event):
+        self._hover_pos = event.position()
+        self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover_pos is not None:
+            self._hover_pos = None
+            self.update()
+        super().leaveEvent(event)
+
     @staticmethod
     def _elide(text, max_chars=16):
         text = str(text)
@@ -945,13 +1116,15 @@ class LatencyChart(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         dark = self._dark
-        bg = QColor("#181a23" if dark else "#ffffff")
-        title_color = QColor("#8a8f98" if dark else "#687076")
-        muted = QColor("#62666d" if dark else "#889096")
-        grid_color = QColor(255, 255, 255, 12) if dark else QColor(0, 0, 0, 14)
-        plot_border = QColor(255, 255, 255, 20) if dark else QColor(0, 0, 0, 20)
-        legend_color = QColor("#f7f8f8" if dark else "#191a1b")
-        legend_bg = QColor("#212530" if dark else "#f4f5f6")
+        t = _theme_tokens(dark)
+        bg = QColor(t["bg_table"])
+        title_color = QColor(t["text_muted"])
+        axis_text = QColor(t["text_caption"])
+        grid_color = QColor(255, 255, 255, 16) if dark else QColor(15, 23, 42, 18)
+        plot_border = QColor(255, 255, 255, 24) if dark else QColor(15, 23, 42, 24)
+        legend_color = QColor(t["text_main"])
+        legend_bg = QColor(t["header_bg"])
+        drop_color = QColor(t["status_err"])
         colors = self.COLORS_DARK if dark else self.COLORS_LIGHT
 
         painter.fillRect(self.rect(), bg)
@@ -966,9 +1139,9 @@ class LatencyChart(QWidget):
             painter.drawText(16, 22, "LATENCY TELEMETRY TRACE")
 
         n_hosts = len(self.history)
-        legend_w = 148 if n_hosts else 0
-        left_axis, top_m, bottom_m, right_gap = 52, 38, 30, 8
-        plot = self.rect().adjusted(left_axis, top_m, -(legend_w + right_gap + 4), -bottom_m)
+        legend_w = 196 if n_hosts else 0
+        left_axis, top_m, bottom_m, right_gap = 56, 38, 32, 10
+        plot = self.rect().adjusted(left_axis, top_m, -(legend_w + right_gap + 6), -bottom_m)
         legend_rect = QRectF(
             self.width() - legend_w - right_gap,
             top_m,
@@ -980,7 +1153,7 @@ class LatencyChart(QWidget):
             return
 
         if not self.history:
-            painter.setPen(muted)
+            painter.setPen(axis_text)
             painter.setFont(QFont("Segoe UI", 10))
             painter.drawText(plot, Qt.AlignCenter, "Waiting for ICMP telemetry samples...")
             return
@@ -988,20 +1161,20 @@ class LatencyChart(QWidget):
         valid = [v for vals in self.history.values() for v in vals if v is not None and v >= 0]
         max_latency = max(10.0, (max(valid) if valid else 10.0) * 1.15)
 
-        # Draw grid lines
+        # Draw grid lines and WCAG AA Y-axis labels
         grid_pen = QPen(grid_color)
         grid_pen.setStyle(Qt.DotLine)
+        axis_font = QFont("Consolas", 9)
+        axis_font.setStyleHint(QFont.Monospace)
         for i in range(5):
             y = plot.top() + plot.height() * i / 4
             painter.setPen(grid_pen)
             painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
             val = max_latency * (4 - i) / 4
-            painter.setPen(muted)
-            axis_font = QFont("Consolas", 8)
-            axis_font.setStyleHint(QFont.Monospace)
+            painter.setPen(axis_text)
             painter.setFont(axis_font)
             painter.drawText(
-                QRectF(2, y - 8, left_axis - 6, 16),
+                QRectF(2, y - 9, left_axis - 8, 18),
                 Qt.AlignRight | Qt.AlignVCenter,
                 f"{val:.0f}ms",
             )
@@ -1012,123 +1185,216 @@ class LatencyChart(QWidget):
         painter.setClipRect(plot)
 
         x_slots = max(2, max((len(v) for v in self.history.values()), default=2))
+        has_selection = bool(self._selected_host and self._selected_host in self.history)
 
-        # Draw traces with smooth subtle gradients and anti-aliased lines
-        for host, values in self.history.items():
+        # Draw non-selected hosts first, selected host last on top
+        ordered_items = sorted(
+            self.history.items(),
+            key=lambda kv: 1 if kv[0] == self._selected_host else 0,
+        )
+
+        for host, values in ordered_items:
             if not values:
                 continue
-            base_color = self._color_for_host(host, colors)
+            is_selected = host == self._selected_host
+            base_color = QColor(self._color_for_host(host, colors))
+            if has_selection and not is_selected:
+                base_color.setAlpha(88)
+
             pen = QPen(base_color)
-            pen.setWidth(2)
+            pen.setWidthF(2.6 if is_selected else 1.8)
+            pen.setStyle(Qt.SolidLine if is_selected else self._line_style_for_host(host))
             pen.setCapStyle(Qt.RoundCap)
             pen.setJoinStyle(Qt.RoundJoin)
 
             n = len(values)
             offset_slot = x_slots - n
-            points = []
+
+            # Split into contiguous valid segments so Null drops leave real visual gaps (never 0ms)
+            segments: list[list[QPointF]] = []
+            current_seg: list[QPointF] = []
+            drop_xs: list[float] = []
+            last_valid_pt: QPointF | None = None
+
             for i, value in enumerate(values):
                 x = plot.left() if x_slots <= 1 else plot.left() + plot.width() * (offset_slot + i) / (x_slots - 1)
                 if value is None:
-                    y = float(plot.bottom())
+                    drop_xs.append(x)
+                    if current_seg:
+                        segments.append(current_seg)
+                        current_seg = []
                 else:
                     clamped = max(0.0, min(float(value), max_latency))
                     y = plot.bottom() - plot.height() * clamped / max_latency
-                points.append(QPointF(x, y))
+                    pt = QPointF(x, y)
+                    current_seg.append(pt)
+                    last_valid_pt = pt
+            if current_seg:
+                segments.append(current_seg)
 
-            # Subtle area gradient under trace
-            if len(points) >= 2:
-                poly_points = [QPointF(points[0].x(), plot.bottom())] + points + [QPointF(points[-1].x(), plot.bottom())]
-                grad = QLinearGradient(0, plot.top(), 0, plot.bottom())
-                fill_color_top = QColor(base_color)
-                fill_color_top.setAlpha(26 if dark else 18)
-                grad.setColorAt(0.0, fill_color_top)
-                fill_color_bot = QColor(base_color)
-                fill_color_bot.setAlpha(0)
-                grad.setColorAt(1.0, fill_color_bot)
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(QBrush(grad))
-                painter.drawPolygon(poly_points)
+            # Area fill only when <= 4 series OR on the explicitly selected host
+            draw_area = is_selected or (n_hosts <= 4 and not has_selection)
+            if draw_area:
+                for seg in segments:
+                    if len(seg) < 2:
+                        continue
+                    poly_points = [QPointF(seg[0].x(), plot.bottom())] + seg + [QPointF(seg[-1].x(), plot.bottom())]
+                    grad = QLinearGradient(0, plot.top(), 0, plot.bottom())
+                    fill_top = QColor(base_color)
+                    fill_top.setAlpha(36 if is_selected else (24 if dark else 16))
+                    grad.setColorAt(0.0, fill_top)
+                    fill_bot = QColor(base_color)
+                    fill_bot.setAlpha(0)
+                    grad.setColorAt(1.0, fill_bot)
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QBrush(grad))
+                    painter.drawPolygon(poly_points)
 
-            # Draw subtle red timeout drop ticks at the bottom axis for dropped packets
-            drop_pen = QPen(QColor("#f43f5e" if dark else "#e11d48"))
-            drop_pen.setWidthF(1.5)
-            for i, val in enumerate(values):
-                if val is None:
-                    x = points[i].x()
-                    painter.setPen(drop_pen)
-                    painter.drawLine(QPointF(x, plot.bottom() - 6), QPointF(x, plot.bottom()))
-
-            # Trace lines: solid between valid responses (including 0.0ms localhost); dotted bridge across drops
-            painter.setPen(pen)
+            # Draw contiguous valid segments + isolated single-point markers
             painter.setBrush(Qt.NoBrush)
-            for i in range(1, len(points)):
-                if values[i - 1] is not None and values[i] is not None:
+            for seg in segments:
+                if len(seg) >= 2:
                     painter.setPen(pen)
-                    painter.drawLine(points[i - 1], points[i])
-                else:
-                    dashed_pen = QPen(base_color)
-                    dashed_pen.setWidthF(1.0)
-                    dashed_pen.setStyle(Qt.DotLine)
-                    painter.setPen(dashed_pen)
-                    painter.drawLine(points[i - 1], points[i])
+                    for i in range(1, len(seg)):
+                        painter.drawLine(seg[i - 1], seg[i])
+                elif len(seg) == 1:
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QBrush(base_color))
+                    painter.drawEllipse(seg[0], 2.2, 2.2)
+                    painter.setBrush(Qt.NoBrush)
 
-            # Endpoint live pulse dot with glowing halo
-            if points:
-                last_is_up = values[-1] is not None
-                dot_color = base_color if last_is_up else QColor("#f43f5e" if dark else "#e11d48")
-                painter.setBrush(QBrush(dot_color))
+            # Mark dropped samples solely on the bottom drop strip (never pulling the curve to 0ms)
+            if drop_xs:
+                tick_color = QColor(drop_color)
+                if has_selection and not is_selected:
+                    tick_color.setAlpha(90)
+                drop_pen = QPen(tick_color)
+                drop_pen.setWidthF(1.6)
+                painter.setPen(drop_pen)
+                for dx in drop_xs:
+                    painter.drawLine(QPointF(dx, plot.bottom() - 7), QPointF(dx, plot.bottom()))
+                    painter.drawLine(QPointF(dx - 2.2, plot.bottom() - 9.5), QPointF(dx + 2.2, plot.bottom() - 5.0))
+                    painter.drawLine(QPointF(dx - 2.2, plot.bottom() - 5.0), QPointF(dx + 2.2, plot.bottom() - 9.5))
+
+            # Endpoint live indicator dot
+            last_is_up = values[-1] is not None
+            if last_is_up and last_valid_pt is not None:
+                painter.setBrush(QBrush(base_color))
                 painter.setPen(Qt.NoPen)
-                painter.drawEllipse(points[-1], 2.5, 2.5)
-                halo_pen = QPen(dot_color)
+                painter.drawEllipse(last_valid_pt, 3.0 if is_selected else 2.5, 3.0 if is_selected else 2.5)
+                halo_pen = QPen(base_color)
                 halo_pen.setWidthF(1.0)
                 painter.setPen(halo_pen)
                 painter.setBrush(Qt.NoBrush)
-                painter.drawEllipse(points[-1], 4.5, 4.5)
+                painter.drawEllipse(last_valid_pt, 5.0 if is_selected else 4.2, 5.0 if is_selected else 4.2)
+
+        # Read-only interactive hover crosshair + tooltip readout
+        if self._hover_pos is not None and plot.contains(self._hover_pos) and x_slots >= 2:
+            rel_x = (self._hover_pos.x() - plot.left()) / max(1.0, plot.width())
+            slot_idx = max(0, min(x_slots - 1, round(rel_x * (x_slots - 1))))
+            snap_x = plot.left() + plot.width() * slot_idx / (x_slots - 1)
+            cross_pen = QPen(QColor(255, 255, 255, 70) if dark else QColor(15, 23, 42, 70), 1.0, Qt.DashLine)
+            painter.setPen(cross_pen)
+            painter.drawLine(QPointF(snap_x, plot.top()), QPointF(snap_x, plot.bottom()))
+
+            hover_rows: list[tuple[str, QColor, str]] = []
+            for host, values in ordered_items[::-1]:
+                offset_slot = x_slots - len(values)
+                local_idx = slot_idx - offset_slot
+                if 0 <= local_idx < len(values):
+                    v = values[local_idx]
+                    val_txt = f"{v:.1f} ms" if v is not None else "DROP"
+                    c = self._color_for_host(host, colors) if v is not None else drop_color
+                    hover_rows.append((host, c, val_txt))
+                if len(hover_rows) >= 6:
+                    break
+
+            if hover_rows:
+                box_w = 196.0
+                line_h = 16.0
+                box_h = 22.0 + len(hover_rows) * line_h
+                bx = snap_x + 10.0 if (snap_x + 10.0 + box_w) <= plot.right() else snap_x - box_w - 10.0
+                bx = max(plot.left() + 4.0, bx)
+                by = plot.top() + 8.0
+                tip_rect = QRectF(bx, by, box_w, box_h)
+                tip_bg = QColor(t["bg_card"])
+                tip_bg.setAlpha(240)
+                painter.setPen(QPen(plot_border))
+                painter.setBrush(QBrush(tip_bg))
+                painter.drawRoundedRect(tip_rect, 6, 6)
+
+                painter.setFont(QFont("Consolas", 8))
+                painter.setPen(axis_text)
+                painter.drawText(QRectF(bx + 8, by + 4, box_w - 16, 14), Qt.AlignLeft | Qt.AlignVCenter, f"Sample #{slot_idx + 1}")
+                for idx_r, (h_name, h_col, h_val) in enumerate(hover_rows):
+                    ry = by + 20 + idx_r * line_h
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QBrush(h_col))
+                    painter.drawEllipse(QPointF(bx + 12, ry + 7), 3, 3)
+                    painter.setPen(legend_color)
+                    painter.drawText(QRectF(bx + 20, ry, box_w - 86, line_h), Qt.AlignLeft | Qt.AlignVCenter, self._elide(h_name, 14))
+                    painter.setPen(h_col)
+                    painter.drawText(QRectF(bx + box_w - 66, ry, 58, line_h), Qt.AlignRight | Qt.AlignVCenter, h_val)
 
         painter.restore()
 
-        # Legend Box (Concentric 8px radius)
+        # Legend Box (196px wide so full IPv4 addresses fit cleanly + latest value readout)
         painter.fillRect(legend_rect, legend_bg)
         painter.setPen(QPen(plot_border))
         painter.drawRoundedRect(legend_rect, 8, 8)
 
-        row_h = 20
+        row_h = 21
         max_rows = max(1, int(legend_rect.height() // row_h) - 1)
         items = list(self.history.items())
         shown = items[:max_rows]
         hidden = len(items) - len(shown)
 
-        painter.setFont(QFont("Segoe UI", 8))
-        for idx, item in enumerate(shown):
-            host = item[0]
-            ly = legend_rect.top() + 10 + idx * row_h
+        legend_font = QFont("Segoe UI", 9)
+        val_font = QFont("Consolas", 8)
+        val_font.setStyleHint(QFont.Monospace)
+        for idx, (host, values) in enumerate(shown):
+            ly = legend_rect.top() + 12 + idx * row_h
             color = self._color_for_host(host, colors)
+            is_sel = host == self._selected_host
             lx = legend_rect.left() + 8
             painter.setBrush(QBrush(color))
             painter.setPen(Qt.NoPen)
-            painter.drawRoundedRect(QRectF(lx, ly - 3, 10, 6), 3, 3)
-            painter.setPen(legend_color)
+            painter.drawRoundedRect(QRectF(lx, ly - 3, 12, 6), 3, 3)
+
+            latest_val = values[-1] if values else None
+            latest_txt = f"{latest_val:.1f}ms" if latest_val is not None else "DROP"
+
+            painter.setFont(legend_font)
+            painter.setPen(legend_color if (is_sel or not has_selection) else axis_text)
             painter.drawText(
-                QRectF(lx + 16, ly - 7, legend_w - 24, 14),
+                QRectF(lx + 17, ly - 8, legend_w - 82, 16),
                 Qt.AlignLeft | Qt.AlignVCenter,
-                self._elide(host, 13),
+                self._elide(host, 16),
+            )
+            painter.setFont(val_font)
+            painter.setPen(color if latest_val is not None else drop_color)
+            painter.drawText(
+                QRectF(legend_rect.right() - 62, ly - 8, 54, 16),
+                Qt.AlignRight | Qt.AlignVCenter,
+                latest_txt,
             )
 
         extra_omitted = max(0, self.total_candidates - len(items))
         total_omitted = hidden + extra_omitted
         if total_omitted > 0:
-            ly = legend_rect.top() + 10 + len(shown) * row_h
-            painter.setPen(muted)
+            ly = legend_rect.top() + 12 + len(shown) * row_h
+            painter.setFont(legend_font)
+            painter.setPen(axis_text)
             painter.drawText(
-                QRectF(legend_rect.left() + 8, ly - 7, legend_w - 16, 14),
+                QRectF(legend_rect.left() + 8, ly - 8, legend_w - 16, 16),
                 Qt.AlignLeft | Qt.AlignVCenter,
                 f"+{total_omitted} more...",
             )
 
-        painter.setPen(muted)
-        painter.setFont(QFont("Segoe UI", 8))
+        painter.setPen(axis_text)
+        painter.setFont(QFont("Segoe UI", 9))
         painter.drawText(
-            QRectF(plot.left(), plot.bottom() + 6, plot.width(), 18),
+            QRectF(plot.left(), plot.bottom() + 6, plot.width(), 20),
             Qt.AlignCenter,
             f"Buffer window: last {self.max_points} telemetry probes",
         )
@@ -1399,6 +1665,7 @@ class PingMonitorApp(QMainWindow):
 
         self.theme_btn = QPushButton()
         self.theme_btn.setFixedSize(36, 30)
+        self.theme_btn.setCursor(Qt.PointingHandCursor)
         self.theme_btn.clicked.connect(self.toggle_theme)
         self.theme_btn.setObjectName("themeToggleBtn")
 
@@ -1452,19 +1719,23 @@ class PingMonitorApp(QMainWindow):
         self.import_btn = QPushButton("Import List")
         self.import_btn.clicked.connect(self.import_hosts_from_file)
         self.import_btn.setObjectName("secondaryBtn")
+        self.import_btn.setCursor(Qt.PointingHandCursor)
         self.import_btn.setFixedHeight(34)
         row1.addWidget(self.import_btn)
 
         self.save_config_btn = QPushButton("Save Config")
         self.save_config_btn.clicked.connect(self.save_config)
         self.save_config_btn.setObjectName("secondaryBtn")
+        self.save_config_btn.setCursor(Qt.PointingHandCursor)
         self.save_config_btn.setFixedHeight(34)
         row1.addWidget(self.save_config_btn)
 
-        self.start_btn = QPushButton("▶ Start Monitoring")
+        self.start_btn = QPushButton("Start Monitoring")
         self.start_btn.setObjectName("primaryBtn")
+        self.start_btn.setCursor(Qt.PointingHandCursor)
         self.start_btn.setFixedHeight(34)
-        self.start_btn.setMinimumWidth(140)
+        self.start_btn.setMinimumWidth(148)
+        self.start_btn.setIconSize(QSize(13, 13))
         self.start_btn.clicked.connect(self.toggle_monitoring)
         row1.addWidget(self.start_btn)
 
@@ -1567,34 +1838,35 @@ class PingMonitorApp(QMainWindow):
 
         row2.addStretch()
 
-        # Action Buttons aligned compactly
+        # Action Buttons aligned compactly (single Export dropdown keeps Row 2 resilient down to 760px)
         self.clear_btn = QPushButton("Clear")
         self.clear_btn.clicked.connect(self.clear_history)
         self.clear_btn.setEnabled(False)
         self.clear_btn.setObjectName("secondaryBtn")
+        self.clear_btn.setCursor(Qt.PointingHandCursor)
         self.clear_btn.setFixedHeight(28)
         row2.addWidget(self.clear_btn)
 
-        self.export_csv_btn = QPushButton("Export CSV")
-        self.export_csv_btn.setEnabled(False)
-        self.export_csv_btn.clicked.connect(self.export_report_csv)
-        self.export_csv_btn.setObjectName("secondaryBtn")
-        self.export_csv_btn.setFixedHeight(28)
-        row2.addWidget(self.export_csv_btn)
-
-        self.export_xlsx_btn = QPushButton("Export XLSX")
-        self.export_xlsx_btn.setEnabled(False)
-        self.export_xlsx_btn.clicked.connect(self.export_report_xlsx)
-        self.export_xlsx_btn.setObjectName("secondaryBtn")
-        self.export_xlsx_btn.setFixedHeight(28)
-        row2.addWidget(self.export_xlsx_btn)
-
-        self.export_txt_btn = QPushButton("Export TXT")
-        self.export_txt_btn.setEnabled(False)
-        self.export_txt_btn.clicked.connect(self.export_report_summary)
-        self.export_txt_btn.setObjectName("secondaryBtn")
-        self.export_txt_btn.setFixedHeight(28)
-        row2.addWidget(self.export_txt_btn)
+        self.export_btn = QPushButton("Export")
+        self.export_btn.setObjectName("secondaryBtn")
+        self.export_btn.setCursor(Qt.PointingHandCursor)
+        self.export_btn.setFixedHeight(28)
+        self.export_btn.setIconSize(QSize(13, 13))
+        self.export_btn.setToolTip("Export telemetry report (CSV, Excel XLSX, or Summary TXT)")
+        self.export_menu = QMenu(self)
+        self.export_csv_action = self.export_menu.addAction("Export CSV (.csv)")
+        self.export_csv_action.triggered.connect(self.export_report_csv)
+        self.export_xlsx_action = self.export_menu.addAction("Export Excel (.xlsx)")
+        self.export_xlsx_action.triggered.connect(self.export_report_xlsx)
+        self.export_txt_action = self.export_menu.addAction("Export Summary (.txt)")
+        self.export_txt_action.triggered.connect(self.export_report_summary)
+        self.export_btn.setMenu(self.export_menu)
+        # Preserve action references for backwards compatibility with callers/tests
+        self.export_csv_btn = self.export_csv_action
+        self.export_xlsx_btn = self.export_xlsx_action
+        self.export_txt_btn = self.export_txt_action
+        self._set_export_enabled(False)
+        row2.addWidget(self.export_btn)
 
         config_layout.addLayout(row2)
         root.addWidget(config_card)
@@ -1661,12 +1933,13 @@ class PingMonitorApp(QMainWindow):
         self.table.verticalHeader().setDefaultSectionSize(32)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setAlternatingRowColors(False)
+        self.table.setAlternatingRowColors(True)
         self.table.setSortingEnabled(False)
         self.table.setShowGrid(True)
         self.table.setToolTip("Double-click any host to open detailed telemetry inspection (or Ctrl+C / right-click to copy)")
         self.table.viewport().setCursor(Qt.PointingHandCursor)
         self.table.doubleClicked.connect(self.on_table_double_click)
+        self.table.itemSelectionChanged.connect(lambda: self._on_table_selection_changed(self.table))
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_table_context_menu)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
@@ -1677,8 +1950,11 @@ class PingMonitorApp(QMainWindow):
         h.sectionClicked.connect(self.on_table_header_clicked)
         h.setSectionResizeMode(QHeaderView.Interactive)
         h.setStretchLastSection(True)
-        for col_idx, width in enumerate((210, 135, 75, 105, 115, 95)):
+        for col_idx, width in enumerate((220, 140, 75, 105, 115, 95)):
             self.table.setColumnWidth(col_idx, width)
+            hdr_item = self.table.horizontalHeaderItem(col_idx)
+            if hdr_item is not None:
+                hdr_item.setTextAlignment((Qt.AlignRight if col_idx in (2, 3, 4, 5) else Qt.AlignLeft) | Qt.AlignVCenter)
         dash_layout.addWidget(self.table)
         self.vertical_splitter.addWidget(dash_card)
 
@@ -1696,7 +1972,7 @@ class PingMonitorApp(QMainWindow):
         down_layout = QVBoxLayout(down_card)
         down_layout.setContentsMargins(14, 12, 14, 12)
         down_layout.setSpacing(6)
-        down_title = QLabel("No ICMP Reply (Host May Still Be Up)")
+        down_title = QLabel("NO ICMP REPLY (HOST MAY STILL BE UP)")
         down_title.setObjectName("strongLabel")
         down_title.setTextFormat(Qt.PlainText)
         self.down_summary_label = QLabel("No targets monitored")
@@ -1715,10 +1991,12 @@ class PingMonitorApp(QMainWindow):
         self.down_table.verticalHeader().setDefaultSectionSize(32)
         self.down_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.down_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.down_table.setAlternatingRowColors(True)
         self.down_table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.down_table.setSortingEnabled(True)
         self.down_table.setToolTip("Double-click any host to open detailed telemetry inspection (or Ctrl+C / right-click to copy)")
         self.down_table.viewport().setCursor(Qt.PointingHandCursor)
+        self.down_table.itemSelectionChanged.connect(lambda: self._on_table_selection_changed(self.down_table))
         self.down_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.down_table.customContextMenuRequested.connect(self._show_down_table_context_menu)
         dh = self.down_table.horizontalHeader()
@@ -1727,16 +2005,19 @@ class PingMonitorApp(QMainWindow):
         dh.setSortIndicator(0, Qt.AscendingOrder)
         dh.setSectionResizeMode(QHeaderView.Interactive)
         dh.setStretchLastSection(True)
-        for col_idx, width in enumerate((130, 115, 60, 65, 95)):
+        for col_idx, width in enumerate((118, 108, 56, 62, 106)):
             self.down_table.setColumnWidth(col_idx, width)
+            hdr_item = self.down_table.horizontalHeaderItem(col_idx)
+            if hdr_item is not None:
+                hdr_item.setTextAlignment((Qt.AlignRight if col_idx in (2, 3) else Qt.AlignLeft) | Qt.AlignVCenter)
         self.down_table.setShowGrid(True)
         self.down_table.doubleClicked.connect(self.on_down_table_double_click)
         down_layout.addWidget(self.down_table)
 
         self.lower_splitter.addWidget(down_card)
-        self.lower_splitter.setStretchFactor(0, 7)
-        self.lower_splitter.setStretchFactor(1, 3)
-        self.lower_splitter.setSizes([700, 300])
+        self.lower_splitter.setStretchFactor(0, 60)
+        self.lower_splitter.setStretchFactor(1, 40)
+        self.lower_splitter.setSizes([700, 470])
         self.lower_splitter.setChildrenCollapsible(False)
         self.vertical_splitter.addWidget(self.lower_splitter)
         self.vertical_splitter.setStretchFactor(0, 2)
@@ -1760,189 +2041,158 @@ class PingMonitorApp(QMainWindow):
 
     def apply_style(self):
         dark = self._is_dark
+        t = _theme_tokens(dark)
         if hasattr(self, "brand_icon"):
             self.brand_icon.set_dark(dark)
-        bg_main = "#15171e" if dark else "#f8f9fa"
-        bg_card = "#1c1f28" if dark else "#ffffff"
-        bg_elevated = "#242834" if dark else "#f1f3f5"
-        bg_input = "#191c25" if dark else "#ffffff"
-        border_subtle = "rgba(255, 255, 255, 0.08)" if dark else "rgba(0, 0, 0, 0.08)"
-        border_highlight = "rgba(255, 255, 255, 0.18)" if dark else "rgba(0, 0, 0, 0.16)"
-        border_focus = "#5e6ad2" if dark else "#4f56c0"
-        text_main = "#f7f8f8" if dark else "#191a1b"
-        text_muted = "#8a8f98" if dark else "#687076"
-        text_caption = "#62666d" if dark else "#889096"
-        bg_table = "#181a23" if dark else "#ffffff"
-        grid_color = "rgba(255, 255, 255, 0.04)" if dark else "rgba(0, 0, 0, 0.04)"
-        header_bg = "#212530" if dark else "#f4f5f6"
-        header_text = "#8a8f98" if dark else "#687076"
-        scroll_bg = "transparent"
-        scroll_handle = "#23252a" if dark else "#cbd5e1"
-        scroll_hover = "#34343a" if dark else "#94a3b8"
 
         # Action-aware deliberate accent button (Linear Lavender or Safety Crimson)
         if self.is_monitoring:
-            primary = "#e5484d" if dark else "#d9383e"
-            primary_hover = "#f05b60" if dark else "#be2b31"
-            btn_text = "⏹ Stop Monitoring"
+            primary = "#d9383e" if dark else "#be2b31"
+            primary_hover = "#e5484d" if dark else "#9f1d22"
+            primary_pressed = "#b8252b" if dark else "#881318"
+            btn_text = "Stop Monitoring"
+            btn_icon = _make_vector_icon("stop", "#ffffff", 13)
         else:
-            primary = "#5e6ad2" if dark else "#4f56c0"
-            primary_hover = "#717ce0" if dark else "#434aa8"
-            btn_text = "▶ Start Monitoring"
+            primary = t["accent"]
+            primary_hover = t["accent_hover"]
+            primary_pressed = t["accent_pressed"]
+            btn_text = "Start Monitoring"
+            btn_icon = _make_vector_icon("play", "#ffffff", 13)
         self.start_btn.setText(btn_text)
+        self.start_btn.setIcon(btn_icon)
+        if hasattr(self, "export_btn"):
+            self.export_btn.setIcon(_make_vector_icon("download", t["text_main"], 13))
 
         qss = f"""
         QMainWindow, QWidget {{
-            background-color: {bg_main};
-            color: {text_main};
+            background-color: {t["bg_main"]};
+            color: {t["text_main"]};
             font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
             font-size: 12px;
         }}
         QFrame#cardFrame {{
-            background-color: {bg_card};
-            color: {text_main};
-            border: 1px solid {border_subtle};
+            background-color: {t["bg_card"]};
+            color: {t["text_main"]};
+            border: 1px solid {t["border_subtle"]};
             border-radius: 10px;
         }}
         QFrame#metricCard {{
-            background-color: {bg_card};
-            border: 1px solid {border_subtle};
+            background-color: {t["bg_card"]};
+            border: 1px solid {t["border_subtle"]};
             border-radius: 8px;
         }}
-        QFrame#metricCard:hover {{
-            border-color: {border_highlight};
-            background-color: {bg_elevated};
-        }}
         QLabel#metricTitle {{
-            color: {text_caption};
-            font-size: 9px;
+            color: {t["text_caption"]};
+            font-size: 11px;
             font-weight: 700;
-            letter-spacing: 0.6px;
+            letter-spacing: 0.4px;
             text-transform: uppercase;
         }}
         QLabel#metricValue {{
-            color: {text_main};
-            font-size: 14px;
+            color: {t["text_main"]};
+            font-size: 18px;
             font-weight: 700;
             font-family: "Consolas", monospace;
-            letter-spacing: -0.2px;
+            letter-spacing: -0.3px;
         }}
         QLabel#metricSub {{
-            color: {text_muted};
-            font-size: 10px;
+            color: {t["text_muted"]};
+            font-size: 11px;
         }}
         QSplitter::handle {{
-            background: {border_subtle};
-            height: 2px;
+            background: {t["border_subtle"]};
+            height: 6px;
+            width: 6px;
+        }}
+        QSplitter::handle:hover {{
+            background: {t["accent"]};
         }}
         QLabel {{
-            color: {text_main};
+            color: {t["text_main"]};
             background: transparent;
         }}
         QLabel#brandTitle {{
             font-size: 17px;
             font-weight: 800;
             letter-spacing: -0.02em;
-            color: {text_main};
+            color: {t["text_main"]};
             font-family: "Segoe UI", system-ui, sans-serif;
         }}
         QLabel#brandBadge {{
-            background-color: {"rgba(94, 106, 210, 0.15)" if dark else "#e0e7ff"};
-            color: {"#828fff" if dark else "#4f56c0"};
-            border: 1px solid {"rgba(94, 106, 210, 0.35)" if dark else "#c7d2fe"};
+            background-color: {"rgba(94, 106, 210, 0.18)" if dark else "#e0e7ff"};
+            color: {"#a5b4fc" if dark else "#3730a3"};
+            border: 1px solid {"rgba(124, 135, 242, 0.40)" if dark else "#a5b4fc"};
             border-radius: 5px;
-            padding: 2px 7px;
-            font-size: 9px;
+            padding: 2px 8px;
+            font-size: 10px;
             font-weight: 700;
             letter-spacing: 0.8px;
             font-family: "Segoe UI", system-ui, sans-serif;
         }}
         QLabel#brandSubtitle {{
-            color: {text_muted};
+            color: {t["text_muted"]};
             font-size: 11px;
             font-weight: 400;
             font-family: "Segoe UI", system-ui, sans-serif;
         }}
-        QLabel#appTitle {{
-            font-size: 17px;
-            font-weight: 800;
-            letter-spacing: -0.02em;
-            color: {text_main};
-        }}
-        QLabel#appSubtitle {{
-            color: {text_muted};
-            font-size: 11px;
-            font-weight: 400;
-        }}
         QLabel#appFooter {{
-            color: {text_caption};
+            color: {t["text_caption"]};
             font-size: 11px;
             font-family: "Consolas", monospace;
             letter-spacing: 0.2px;
         }}
         QLabel#sectionCaption {{
-            color: {text_caption};
-            font-size: 10px;
+            color: {t["text_caption"]};
+            font-size: 11px;
             font-weight: 700;
-            letter-spacing: 0.6px;
-            text-transform: uppercase;
-        }}
-        QLabel#targetConfigurationCaption {{
-            color: {text_caption};
-            font-size: 10px;
-            font-weight: 700;
-            letter-spacing: 0.6px;
+            letter-spacing: 0.5px;
             text-transform: uppercase;
         }}
         QLabel#paramLabel {{
-            color: {text_caption};
+            color: {t["text_caption"]};
             font-size: 11px;
             font-weight: 600;
         }}
         QLabel#strongLabel {{
-            color: {text_main};
-            font-weight: 600;
+            color: {t["text_main"]};
+            font-weight: 700;
             font-size: 12px;
-            letter-spacing: 0.2px;
-        }}
-        QLabel#bodyLabel {{
-            color: {text_main};
-            font-size: 12px;
+            letter-spacing: 0.3px;
         }}
         QLabel#captionLabel {{
-            color: {text_caption};
+            color: {t["text_caption"]};
             font-size: 11px;
             font-family: "Consolas", monospace;
         }}
         QLabel#tableHint {{
-            color: {text_caption};
+            color: {t["text_caption"]};
             font-size: 11px;
             font-style: italic;
         }}
         QLabel#healthyLabel {{
-            color: {"#30a46c" if dark else "#18794e"};
+            color: {t["status_ok"]};
             font-weight: 600;
         }}
         QLineEdit, QSpinBox, QDoubleSpinBox {{
-            background-color: {bg_input};
-            color: {text_main};
-            border: 1px solid {border_subtle};
+            background-color: {t["bg_input"]};
+            color: {t["text_main"]};
+            border: 1px solid {t["border_subtle"]};
             border-radius: 7px;
             padding: 5px 9px;
             selection-background-color: {primary};
             selection-color: #ffffff;
             font-family: "Segoe UI", system-ui, sans-serif;
-            font-size: 11px;
+            font-size: 12px;
         }}
         QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
-            border: 1px solid {border_focus};
+            border: 2px solid {t["border_focus"]};
         }}
         QSpinBox::up-button, QDoubleSpinBox::up-button {{
             subcontrol-origin: border;
             subcontrol-position: top right;
             width: 16px;
-            border-left: 1px solid {border_subtle};
-            border-bottom: 1px solid {border_subtle};
+            border-left: 1px solid {t["border_subtle"]};
+            border-bottom: 1px solid {t["border_subtle"]};
             border-top-right-radius: 6px;
             background: transparent;
         }}
@@ -1950,116 +2200,168 @@ class PingMonitorApp(QMainWindow):
             subcontrol-origin: border;
             subcontrol-position: bottom right;
             width: 16px;
-            border-left: 1px solid {border_subtle};
+            border-left: 1px solid {t["border_subtle"]};
             border-bottom-right-radius: 6px;
             background: transparent;
         }}
         QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
         QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
-            background: {bg_elevated};
+            background: {t["bg_hover"]};
         }}
         QLineEdit#searchBox {{
             padding: 5px 10px;
-            font-size: 11px;
+            font-size: 12px;
             border-radius: 7px;
         }}
         QPushButton#primaryBtn {{
             background-color: {primary};
             color: #ffffff;
-            border: 1px solid {"rgba(255, 255, 255, 0.15)" if dark else "transparent"};
+            border: 1px solid {"rgba(255, 255, 255, 0.16)" if dark else "transparent"};
             border-radius: 7px;
             font-weight: 600;
             font-size: 12px;
-            padding: 7px 18px;
+            padding: 7px 16px;
             letter-spacing: 0.2px;
         }}
         QPushButton#primaryBtn:hover {{
             background-color: {primary_hover};
         }}
+        QPushButton#primaryBtn:pressed {{
+            background-color: {primary_pressed};
+        }}
+        QPushButton#primaryBtn:focus {{
+            border: 2px solid {t["border_focus"]};
+        }}
         QPushButton#primaryBtn:disabled {{
-            background-color: {"#121316" if dark else "#e2e8f0"};
-            color: {"#454954" if dark else "#94a3b8"};
-            border: 1px solid {border_subtle};
+            background-color: {t["disabled_bg"]};
+            color: {t["disabled_fg"]};
+            border: 1px solid {t["border_subtle"]};
         }}
         QPushButton#secondaryBtn {{
-            background-color: {bg_elevated};
-            color: {text_main};
-            border: 1px solid {border_subtle};
+            background-color: {t["bg_elevated"]};
+            color: {t["text_main"]};
+            border: 1px solid {t["border_subtle"]};
             border-radius: 7px;
             font-weight: 500;
-            font-size: 11px;
-            padding: 6px 13px;
+            font-size: 12px;
+            padding: 5px 14px;
+        }}
+        QPushButton#secondaryBtn::menu-indicator {{
+            subcontrol-origin: padding;
+            subcontrol-position: center right;
+            padding-right: 6px;
         }}
         QPushButton#secondaryBtn:hover {{
-            background-color: {"#1c1e22" if dark else "#e5e7eb"};
-            border-color: {border_highlight};
+            background-color: {t["bg_hover"]};
+            border-color: {t["border_highlight"]};
+        }}
+        QPushButton#secondaryBtn:pressed {{
+            background-color: {t["bg_pressed"]};
+        }}
+        QPushButton#secondaryBtn:focus {{
+            border: 2px solid {t["border_focus"]};
         }}
         QPushButton#secondaryBtn:disabled {{
-            color: {text_caption};
-            border-color: {border_subtle};
-            background-color: {"#0d0e10" if dark else "#f3f4f6"};
+            color: {t["disabled_fg"]};
+            border-color: {t["border_subtle"]};
+            background-color: {t["disabled_bg"]};
         }}
         QPushButton#themeToggleBtn {{
-            background-color: {bg_elevated};
-            color: {text_main};
-            border: 1px solid {border_subtle};
+            background-color: {t["bg_elevated"]};
+            color: {t["text_main"]};
+            border: 1px solid {t["border_subtle"]};
             border-radius: 7px;
             font-size: 13px;
         }}
         QPushButton#themeToggleBtn:hover {{
-            background-color: {"#1c1e22" if dark else "#e5e7eb"};
-            border-color: {border_highlight};
+            background-color: {t["bg_hover"]};
+            border-color: {t["border_highlight"]};
+        }}
+        QPushButton#themeToggleBtn:pressed {{
+            background-color: {t["bg_pressed"]};
+        }}
+        QPushButton#themeToggleBtn:focus {{
+            border: 2px solid {t["border_focus"]};
+        }}
+        QMenu {{
+            background-color: {t["bg_card"]};
+            color: {t["text_main"]};
+            border: 1px solid {t["border_highlight"]};
+            border-radius: 8px;
+            padding: 4px;
+            font-size: 12px;
+        }}
+        QMenu::item {{
+            padding: 6px 14px;
+            border-radius: 5px;
+        }}
+        QMenu::item:selected {{
+            background-color: {t["bg_hover"]};
+            color: {t["text_main"]};
+        }}
+        QMenu::item:disabled {{
+            color: {t["disabled_fg"]};
         }}
         QTableWidget {{
-            background-color: {bg_table};
-            color: {text_main};
-            gridline-color: {grid_color};
-            border: 1px solid {border_subtle};
+            background-color: {t["bg_table"]};
+            alternate-background-color: {t["bg_table_alt"]};
+            color: {t["text_main"]};
+            selection-background-color: {t["row_selected"]};
+            selection-color: {t["text_main"]};
+            gridline-color: {t["grid"]};
+            border: 1px solid {t["border_subtle"]};
             border-radius: 8px;
-            outline: none;
         }}
         QTableWidget:focus {{
-            border: 1px solid {border_focus};
+            border: 2px solid {t["border_focus"]};
         }}
         QTableWidget::item {{
-            color: {text_main};
-            background-color: {bg_table};
+            color: {t["text_main"]};
             padding: 6px 10px;
             font-family: "Consolas", monospace;
-            font-size: 11px;
+            font-size: 12px;
+        }}
+        QTableWidget::item:hover {{
+            background-color: {t["row_hover"]};
         }}
         QTableWidget::item:selected {{
-            background-color: {"#1a1c22" if dark else "#e8edf5"};
-            color: {text_main};
+            background-color: {t["row_selected"]};
+            color: {t["text_main"]};
         }}
         QHeaderView::section {{
-            background-color: {header_bg};
-            color: {header_text};
+            background-color: {t["header_bg"]};
+            color: {t["text_muted"]};
             border: none;
-            border-bottom: 1px solid {border_subtle};
-            border-right: 1px solid {grid_color};
-            padding: 7px 16px 7px 10px;
-            font-size: 10px;
+            border-bottom: 1px solid {t["border_subtle"]};
+            border-right: 1px solid {t["grid"]};
+            padding: 7px 14px 7px 10px;
+            font-size: 11px;
             font-weight: 700;
-            letter-spacing: 0.06em;
+            letter-spacing: 0.05em;
             text-transform: uppercase;
             font-family: "Segoe UI", system-ui, sans-serif;
         }}
+        QTableWidget#noReplyTable::item {{
+            padding: 6px 6px;
+        }}
+        QTableWidget#noReplyTable QHeaderView::section {{
+            padding: 7px 6px;
+        }}
         QHeaderView {{
-            background-color: {header_bg};
+            background-color: {t["header_bg"]};
         }}
         QScrollBar:vertical, QScrollBar:horizontal {{
-            background: {scroll_bg};
+            background: transparent;
             border: none;
             width: 7px;
             height: 7px;
         }}
         QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{
-            background: {scroll_handle};
+            background: {t["scroll_handle"]};
             border-radius: 3px;
         }}
         QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {{
-            background: {scroll_hover};
+            background: {t["scroll_hover"]};
         }}
         QTableWidget#liveTelemetryTable QScrollBar:vertical, QTableWidget#noReplyTable QScrollBar:vertical {{
             width: 8px;
@@ -2068,21 +2370,21 @@ class PingMonitorApp(QMainWindow):
         }}
         QTableWidget#liveTelemetryTable QScrollBar::handle:vertical, QTableWidget#noReplyTable QScrollBar::handle:vertical {{
             min-height: 40px;
-            background: {scroll_handle};
+            background: {t["scroll_handle"]};
             border-radius: 4px;
         }}
         QTableWidget#liveTelemetryTable QScrollBar::handle:vertical:hover, QTableWidget#noReplyTable QScrollBar::handle:vertical:hover {{
-            background: {scroll_hover};
+            background: {t["scroll_hover"]};
         }}
         QScrollBar::add-line, QScrollBar::sub-line {{
             height: 0;
             width: 0;
         }}
         QToolTip {{
-            background-color: {bg_elevated};
-            color: {text_main};
-            border: 1px solid {border_subtle};
-            padding: 4px 8px;
+            background-color: {t["bg_elevated"]};
+            color: {t["text_main"]};
+            border: 1px solid {t["border_highlight"]};
+            padding: 5px 9px;
             border-radius: 6px;
             font-size: 11px;
         }}
@@ -2111,11 +2413,11 @@ class PingMonitorApp(QMainWindow):
             ]
             if not down_hosts:
                 self.down_summary_label.setStyleSheet(
-                    f"color: {'#30a46c' if dark else '#18794e'}; font-weight: 600; background: transparent;"
+                    f"color: {t['status_ok']}; font-weight: 600; background: transparent;"
                 )
             else:
                 self.down_summary_label.setStyleSheet(
-                    f"color: {'#f43f5e' if dark else '#e11d48'}; font-weight: 600; background: transparent;"
+                    f"color: {t['status_err']}; font-weight: 600; background: transparent;"
                 )
 
         self._refresh_table_row_themes()
@@ -2124,62 +2426,85 @@ class PingMonitorApp(QMainWindow):
 
     def _refresh_table_row_themes(self):
         dark = self._is_dark
-        text_color = QColor("#f7f8f8" if dark else "#191a1b")
-        bg_color = QColor("#181a23" if dark else "#ffffff")
+        t = _theme_tokens(dark)
+        text_color = QColor(t["text_main"])
         for table in (self.table, self.down_table):
             for row in range(table.rowCount()):
                 for col in range(table.columnCount()):
                     item = table.item(row, col)
                     if item is not None:
-                        item.setBackground(bg_color)
+                        # Clear hardcoded row background so QSS alternating, hover, and selection states render cleanly
+                        item.setData(Qt.BackgroundRole, None)
                         if col == 1:
                             status = item.text()
                             if "Connected" in status:
-                                item.setForeground(QColor("#30a46c" if dark else "#18794e"))
+                                item.setForeground(QColor(t["status_ok"]))
                             elif "No ICMP Reply" in status:
-                                item.setForeground(QColor("#f5a623" if dark else "#d97706"))
+                                item.setForeground(QColor(t["status_warn"]))
                             elif any(k in status for k in ("Queued", "Idle")):
-                                item.setForeground(QColor("#8a8f98" if dark else "#687076"))
+                                item.setForeground(QColor(t["text_muted"]))
                             else:
-                                item.setForeground(QColor("#f43f5e" if dark else "#e11d48"))
+                                item.setForeground(QColor(t["status_err"]))
                         else:
                             item.setForeground(text_color)
 
     def _set_status_idle(self):
         dark = self._is_dark
-        bg = "rgba(255, 255, 255, 0.05)" if dark else "rgba(0, 0, 0, 0.04)"
-        border = "rgba(255, 255, 255, 0.10)" if dark else "rgba(0, 0, 0, 0.08)"
-        text = "#8a8f98" if dark else "#687076"
+        t = _theme_tokens(dark)
+        bg = "rgba(255, 255, 255, 0.06)" if dark else "rgba(15, 23, 42, 0.05)"
+        border = t["border_subtle"]
+        text = t["text_muted"]
         self.status_pill.setText("IDLE")
         self.status_pill.setStyleSheet(
             f"background: {bg}; color: {text}; border: 1px solid {border}; "
-            "border-radius: 6px; font-weight: 700; font-size: 10px; letter-spacing: 0.8px; padding: 3px 10px; "
+            "border-radius: 6px; font-weight: 700; font-size: 11px; letter-spacing: 0.8px; padding: 3px 10px; "
             'font-family: "Segoe UI", system-ui, sans-serif;'
         )
 
     def _set_status_running(self):
         dark = self._is_dark
-        bg = "rgba(48, 164, 108, 0.12)" if dark else "rgba(24, 121, 78, 0.08)"
-        border = "rgba(48, 164, 108, 0.40)" if dark else "rgba(24, 121, 78, 0.35)"
-        text = "#30a46c" if dark else "#18794e"
+        t = _theme_tokens(dark)
+        bg = "rgba(52, 211, 153, 0.14)" if dark else "#dcfce7"
+        border = "rgba(52, 211, 153, 0.40)" if dark else "#86efac"
+        text = t["status_ok"]
         self.status_pill.setText("MONITORING")
         self.status_pill.setStyleSheet(
             f"background: {bg}; color: {text}; border: 1px solid {border}; "
-            "border-radius: 6px; font-weight: 700; font-size: 10px; letter-spacing: 0.8px; padding: 3px 10px; "
+            "border-radius: 6px; font-weight: 700; font-size: 11px; letter-spacing: 0.8px; padding: 3px 10px; "
             'font-family: "Segoe UI", system-ui, sans-serif;'
         )
 
     def _set_status_stopping(self):
         dark = self._is_dark
-        bg = "rgba(245, 166, 35, 0.12)" if dark else "rgba(217, 119, 6, 0.08)"
-        border = "rgba(245, 166, 35, 0.40)" if dark else "rgba(217, 119, 6, 0.35)"
-        text = "#f5a623" if dark else "#d97706"
+        t = _theme_tokens(dark)
+        bg = "rgba(251, 191, 36, 0.14)" if dark else "#fef3c7"
+        border = "rgba(251, 191, 36, 0.40)" if dark else "#f59e0b"
+        text = t["status_warn"]
         self.status_pill.setText("STOPPING")
         self.status_pill.setStyleSheet(
             f"background: {bg}; color: {text}; border: 1px solid {border}; "
-            "border-radius: 6px; font-weight: 700; font-size: 10px; letter-spacing: 0.8px; padding: 3px 10px; "
+            "border-radius: 6px; font-weight: 700; font-size: 11px; letter-spacing: 0.8px; padding: 3px 10px; "
             'font-family: "Segoe UI", system-ui, sans-serif;'
         )
+
+    def _set_export_enabled(self, enabled: bool):
+        if hasattr(self, "export_btn"):
+            self.export_btn.setEnabled(enabled)
+        for act_name in ("export_csv_action", "export_xlsx_action", "export_txt_action"):
+            act = getattr(self, act_name, None)
+            if act is not None:
+                act.setEnabled(enabled)
+
+    def _on_table_selection_changed(self, table: QTableWidget):
+        if not hasattr(self, "chart"):
+            return
+        selected = table.selectionModel().selectedRows()
+        if not selected:
+            self.chart.set_selected_host(None)
+            return
+        row = selected[0].row()
+        item = table.item(row, 0)
+        self.chart.set_selected_host(item.text() if item else None)
 
     # ------------------------------------------------------------------ Helpers
     _is_down_status = staticmethod(is_down_status)
@@ -2545,23 +2870,21 @@ class PingMonitorApp(QMainWindow):
         self.update_dns_pill(0)
 
         self._run_id += 1
+        t = _theme_tokens(self._is_dark)
+        text_color = QColor(t["text_main"])
+        queued_color = QColor(t["text_muted"])
+        mono_font = QFont("Consolas", 10)
+        mono_font.setStyleHint(QFont.Monospace)
         for host in self.hosts:
             self.host_data[host] = create_host_record(host, self.graph_history_points)
             row = self.table.rowCount()
             self.table.insertRow(row)
             values = [host, "Queued", "0", "-", "0%", "0"]
             sort_vals = {2: 0, 3: float("inf"), 4: 0.0, 5: 0}
-            dark = self._is_dark
-            text_color = QColor("#f7f8f8" if dark else "#191a1b")
-            bg_color = QColor("#181a23" if dark else "#ffffff")
-            queued_color = QColor("#8a8f98" if dark else "#687076")
-            mono_font = QFont("Consolas", 10)
-            mono_font.setStyleHint(QFont.Monospace)
             for col, value in enumerate(values):
                 item = SortableTableWidgetItem(str(value), numeric=col in (2, 3, 4, 5), sort_value=sort_vals.get(col))
-                item.setTextAlignment(Qt.AlignCenter)
+                item.setTextAlignment((Qt.AlignRight if col in (2, 3, 4, 5) else Qt.AlignLeft) | Qt.AlignVCenter)
                 item.setForeground(queued_color if col == 1 else text_color)
-                item.setBackground(bg_color)
                 if col in (2, 3, 4, 5):
                     item.setFont(mono_font)
                 self.table.setItem(row, col, item)
@@ -2575,12 +2898,9 @@ class PingMonitorApp(QMainWindow):
         else:
             self.host_count_label.setText(f"0 up / {len(self.host_data)} total")
         self.set_controls_enabled(False)
-        self.start_btn.setText("⏹ Stop Monitoring")
         self.apply_style()
         self._set_status_running()
-        self.export_txt_btn.setEnabled(False)
-        self.export_csv_btn.setEnabled(False)
-        self.export_xlsx_btn.setEnabled(False)
+        self._set_export_enabled(False)
         self.clear_btn.setEnabled(False)
         task = ProbeTask(
             run_id=self._run_id,
@@ -2619,12 +2939,9 @@ class PingMonitorApp(QMainWindow):
         self.probe_task = None
         self.set_controls_enabled(True)
         self.start_btn.setEnabled(True)
-        self.start_btn.setText("▶ Start Monitoring")
         self.apply_style()
         self._set_status_idle()
-        self.export_txt_btn.setEnabled(bool(self.host_data))
-        self.export_csv_btn.setEnabled(bool(self.host_data))
-        self.export_xlsx_btn.setEnabled(bool(self.host_data))
+        self._set_export_enabled(bool(self.host_data))
         self.clear_btn.setEnabled(bool(self.host_data))
         self.update_footer_stats()
         if self.host_data and self._confirm(
@@ -2779,7 +3096,7 @@ class PingMonitorApp(QMainWindow):
             row = self.table.rowCount()
             self.table.insertRow(row)
             col0_item = SortableTableWidgetItem(str(values[0]))
-            col0_item.setTextAlignment(Qt.AlignCenter)
+            col0_item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             self.table.setItem(row, 0, col0_item)
             self._host_items[host] = col0_item
         row = col0_item.row()
@@ -2787,8 +3104,8 @@ class PingMonitorApp(QMainWindow):
             return
 
         dark = self._is_dark
-        text_color = QColor("#f7f8f8" if dark else "#191a1b")
-        bg_color = QColor("#181a23" if dark else "#ffffff")
+        t = _theme_tokens(dark)
+        text_color = QColor(t["text_main"])
         mono_font = QFont("Consolas", 10)
         mono_font.setStyleHint(QFont.Monospace)
 
@@ -2798,9 +3115,8 @@ class PingMonitorApp(QMainWindow):
             item = self.table.item(row, col)
             if item is None:
                 item = SortableTableWidgetItem(val_str, numeric=col in (2, 3, 4, 5), sort_value=sv)
-                item.setTextAlignment(Qt.AlignCenter)
+                item.setTextAlignment((Qt.AlignRight if col in (2, 3, 4, 5) else Qt.AlignLeft) | Qt.AlignVCenter)
                 item.setForeground(text_color)
-                item.setBackground(bg_color)
                 if col in (2, 3, 4, 5):
                     item.setFont(mono_font)
                 self.table.setItem(row, col, item)
@@ -2819,13 +3135,13 @@ class PingMonitorApp(QMainWindow):
         status_item = self.table.item(row, 1)
         if status_item is not None:
             if status == "Connected":
-                status_item.setForeground(QColor("#30a46c" if dark else "#18794e"))
+                status_item.setForeground(QColor(t["status_ok"]))
             elif status == "No ICMP Reply":
-                status_item.setForeground(QColor("#f5a623" if dark else "#d97706"))
+                status_item.setForeground(QColor(t["status_warn"]))
             elif status in ("Queued", "Idle"):
-                status_item.setForeground(QColor("#8a8f98" if dark else "#687076"))
+                status_item.setForeground(QColor(t["text_muted"]))
             else:
-                status_item.setForeground(QColor("#f43f5e" if dark else "#e11d48"))
+                status_item.setForeground(QColor(t["status_err"]))
             status_item.setToolTip(self.host_data.get(host, {}).get("last_error") or "")
 
         active_query = self.search_box.text().strip().lower()
@@ -2966,80 +3282,56 @@ class PingMonitorApp(QMainWindow):
         if not hasattr(self, "dns_issues_btn"):
             return
         dark = self._is_dark
+        t = _theme_tokens(dark)
         if count == 0:
             self.dns_issues_btn.setText("0 DNS Issues")
-            if dark:
-                self.dns_issues_btn.setStyleSheet("""
-                    QPushButton#dnsIssuesBtn {
-                        background-color: #151719;
-                        color: #8a8f98;
-                        border: 1px solid rgba(255, 255, 255, 0.08);
-                        border-radius: 6px;
-                        padding: 3px 12px;
-                        font-size: 11px;
-                        font-weight: 500;
-                        font-family: "Segoe UI", system-ui, sans-serif;
-                    }
-                    QPushButton#dnsIssuesBtn:hover {
-                        background-color: #1c1e22;
-                        color: #f7f8f8;
-                        border-color: rgba(255, 255, 255, 0.18);
-                    }
-                """)
-            else:
-                self.dns_issues_btn.setStyleSheet("""
-                    QPushButton#dnsIssuesBtn {
-                        background-color: #f1f3f5;
-                        color: #687076;
-                        border: 1px solid rgba(0, 0, 0, 0.08);
-                        border-radius: 6px;
-                        padding: 3px 12px;
-                        font-size: 11px;
-                        font-weight: 500;
-                        font-family: "Segoe UI", system-ui, sans-serif;
-                    }
-                    QPushButton#dnsIssuesBtn:hover {
-                        background-color: #e5e7eb;
-                        color: #191a1b;
-                        border-color: rgba(0, 0, 0, 0.16);
-                    }
-                """)
+            self.dns_issues_btn.setStyleSheet(f"""
+                QPushButton#dnsIssuesBtn {{
+                    background-color: {t["bg_elevated"]};
+                    color: {t["text_muted"]};
+                    border: 1px solid {t["border_subtle"]};
+                    border-radius: 6px;
+                    padding: 3px 12px;
+                    font-size: 11px;
+                    font-weight: 500;
+                    font-family: "Segoe UI", system-ui, sans-serif;
+                }}
+                QPushButton#dnsIssuesBtn:hover {{
+                    background-color: {t["bg_hover"]};
+                    color: {t["text_main"]};
+                    border-color: {t["border_highlight"]};
+                }}
+                QPushButton#dnsIssuesBtn:pressed {{
+                    background-color: {t["bg_pressed"]};
+                }}
+                QPushButton#dnsIssuesBtn:focus {{
+                    border: 2px solid {t["border_focus"]};
+                }}
+            """)
         else:
             self.dns_issues_btn.setText(f"⚠ {count} DNS Issue{'s' if count != 1 else ''}")
-            if dark:
-                self.dns_issues_btn.setStyleSheet("""
-                    QPushButton#dnsIssuesBtn {
-                        background-color: rgba(245, 166, 35, 0.12);
-                        color: #ffc533;
-                        border: 1px solid rgba(245, 166, 35, 0.40);
-                        border-radius: 6px;
-                        padding: 3px 12px;
-                        font-size: 11px;
-                        font-weight: 700;
-                        font-family: "Segoe UI", system-ui, sans-serif;
-                    }
-                    QPushButton#dnsIssuesBtn:hover {
-                        background-color: rgba(245, 166, 35, 0.22);
-                        border: 1px solid #ffc533;
-                    }
-                """)
-            else:
-                self.dns_issues_btn.setStyleSheet("""
-                    QPushButton#dnsIssuesBtn {
-                        background-color: #fef3c7;
-                        color: #b45309;
-                        border: 1px solid #f59e0b;
-                        border-radius: 6px;
-                        padding: 3px 12px;
-                        font-size: 11px;
-                        font-weight: 700;
-                        font-family: "Segoe UI", system-ui, sans-serif;
-                    }
-                    QPushButton#dnsIssuesBtn:hover {
-                        background-color: #fde68a;
-                        border: 1px solid #d97706;
-                    }
-                """)
+            bg = "rgba(251, 191, 36, 0.14)" if dark else "#fef3c7"
+            bg_hov = "rgba(251, 191, 36, 0.24)" if dark else "#fde68a"
+            bd = "rgba(251, 191, 36, 0.42)" if dark else "#f59e0b"
+            self.dns_issues_btn.setStyleSheet(f"""
+                QPushButton#dnsIssuesBtn {{
+                    background-color: {bg};
+                    color: {t["status_warn"]};
+                    border: 1px solid {bd};
+                    border-radius: 6px;
+                    padding: 3px 12px;
+                    font-size: 11px;
+                    font-weight: 700;
+                    font-family: "Segoe UI", system-ui, sans-serif;
+                }}
+                QPushButton#dnsIssuesBtn:hover {{
+                    background-color: {bg_hov};
+                    border: 1px solid {t["status_warn"]};
+                }}
+                QPushButton#dnsIssuesBtn:focus {{
+                    border: 2px solid {t["border_focus"]};
+                }}
+            """)
 
     def open_dns_issues_dialog(self):
         dns_issues = [
@@ -3066,15 +3358,14 @@ class PingMonitorApp(QMainWindow):
         self.down_table.setRowCount(0)
         self.host_count_label.setText("0 up / 0 total")
         self.down_summary_label.setText("No targets monitored")
-        dark = self._is_dark
+        t = _theme_tokens(self._is_dark)
         self.down_summary_label.setStyleSheet(
-            f"color: {'#30a46c' if dark else '#18794e'}; font-weight: 600; background: transparent;"
+            f"color: {t['status_ok']}; font-weight: 600; background: transparent;"
         )
+        self.chart.set_selected_host(None)
         self.chart.set_data({}, self.graph_history_points)
         self.update_dns_pill(0)
-        self.export_txt_btn.setEnabled(False)
-        self.export_csv_btn.setEnabled(False)
-        self.export_xlsx_btn.setEnabled(False)
+        self._set_export_enabled(False)
         self.clear_btn.setEnabled(False)
         self.update_footer_stats()
 
@@ -3151,6 +3442,7 @@ class PingMonitorApp(QMainWindow):
         if signature != self._last_down_signature:
             self._last_down_signature = signature
             dark = self._is_dark
+            t = _theme_tokens(dark)
             probe_issues = len(probe_issue_signature)
             summary_parts = []
             if down_hosts:
@@ -3163,18 +3455,18 @@ class PingMonitorApp(QMainWindow):
             if summary_parts:
                 self.down_summary_label.setText(" · ".join(summary_parts))
                 if down_hosts:
-                    color = "#f43f5e" if dark else "#e11d48"
+                    color = t["status_err"]
                 elif probe_issues:
-                    color = "#f5a623" if dark else "#d97706"
+                    color = t["status_warn"]
                 else:
-                    color = "#8a8f98" if dark else "#687076"
+                    color = t["text_muted"]
                 self.down_summary_label.setStyleSheet(
                     f"color: {color}; font-weight: 600; background: transparent;"
                 )
             else:
                 self.down_summary_label.setText("No current ICMP failures")
                 self.down_summary_label.setStyleSheet(
-                    f"color: {'#30a46c' if dark else '#18794e'}; font-weight: 600; background: transparent;"
+                    f"color: {t['status_ok']}; font-weight: 600; background: transparent;"
                 )
 
             # In-place down table row synchronization with sorting suspended to prevent mid-loop row shifts
@@ -3191,8 +3483,7 @@ class PingMonitorApp(QMainWindow):
                                 self.down_table.removeRow(r)
 
                 if down_hosts:
-                    text_color = QColor("#f7f8f8" if dark else "#191a1b")
-                    bg_color = QColor("#181a23" if dark else "#ffffff")
+                    text_color = QColor(t["text_main"])
                     mono_font = QFont("Consolas", 10)
                     mono_font.setStyleHint(QFont.Monospace)
                     for host, data in down_hosts:
@@ -3217,9 +3508,8 @@ class PingMonitorApp(QMainWindow):
                             for col, value in enumerate(values):
                                 sv = sort_values.get(col)
                                 item = SortableTableWidgetItem(str(value), numeric=col in (2, 3), sort_value=sv)
-                                item.setTextAlignment(Qt.AlignCenter)
+                                item.setTextAlignment((Qt.AlignRight if col in (2, 3) else Qt.AlignLeft) | Qt.AlignVCenter)
                                 item.setForeground(text_color)
-                                item.setBackground(bg_color)
                                 if col in (2, 3):
                                     item.setFont(mono_font)
                                 self.down_table.setItem(row, col, item)
@@ -3238,9 +3528,9 @@ class PingMonitorApp(QMainWindow):
                         if status_col_item is not None:
                             status_val = str(values[1])
                             if status_val == "No ICMP Reply":
-                                status_col_item.setForeground(QColor("#f5a623" if dark else "#d97706"))
+                                status_col_item.setForeground(QColor(t["status_warn"]))
                             else:
-                                status_col_item.setForeground(QColor("#f43f5e" if dark else "#e11d48"))
+                                status_col_item.setForeground(QColor(t["status_err"]))
             finally:
                 self.down_table.setSortingEnabled(was_sorting)
         self.update_footer_stats()
