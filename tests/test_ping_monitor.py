@@ -1085,6 +1085,145 @@ class PingMonitorAppTests(unittest.TestCase):
             self.window.export_btn.geometry().left(),
         )
 
+    def test_extended_13_column_telemetry_table_and_sparkline(self):
+        from core import create_host_record
+
+        host = "core-gw.example"
+        self.window._run_id = 77
+        self.window.is_monitoring = True
+        self.window.host_data[host] = create_host_record(host, 60)
+        for idx, lat in enumerate((10.0, 20.0, 30.0, None, 40.0), start=1):
+            res = ProbeResult("Connected", lat) if lat is not None else ProbeResult("No ICMP Reply")
+            self.window._handle_probe_result(77, host, res)
+
+        self.window.refresh_dashboard()
+        self.application.processEvents()
+
+        self.assertEqual(self.window.table.columnCount(), 13)
+        self.assertEqual(self.window.table.item(0, 2).text(), "4/5")
+        self.assertEqual(self.window.table.item(0, 6).text(), "10.0 ms")  # Min
+        self.assertEqual(self.window.table.item(0, 7).text(), "25.0 ms")  # Avg
+        self.assertEqual(self.window.table.item(0, 8).text(), "40.0 ms")  # Max
+        self.assertNotEqual(self.window.table.item(0, 9).text(), "—")     # P95
+        self.assertNotEqual(self.window.table.item(0, 10).text(), "—")    # Jitter
+        spark_samples = self.window.table.item(0, 11).data(Qt.UserRole + 1)
+        self.assertEqual(spark_samples, [10.0, 20.0, 30.0, None, 40.0])
+        self.assertNotEqual(self.window.table.item(0, 12).text(), "-")
+
+    def test_quick_status_filter_chips_and_search_combine(self):
+        from core import create_host_record
+
+        self.window._run_id = 78
+        self.window.is_monitoring = True
+        for h in ("ok.example", "degraded.example", "down.example"):
+            self.window.host_data[h] = create_host_record(h, 60)
+
+        self.window._handle_probe_result(78, "ok.example", ProbeResult("Connected", 12.0))
+        self.window._handle_probe_result(78, "degraded.example", ProbeResult("Connected", 180.0))
+        self.window._handle_probe_result(78, "down.example", ProbeResult("No ICMP Reply"))
+        self.window.refresh_dashboard()
+
+        self.assertEqual(self.window.filter_all_btn.text(), "All (3)")
+        self.assertEqual(self.window.filter_online_btn.text(), "Online (2)")
+        self.assertEqual(self.window.filter_degraded_btn.text(), "Degraded (1)")
+        self.assertEqual(self.window.filter_down_btn.text(), "Down (1)")
+
+        self.window.filter_degraded_btn.click()
+        self.application.processEvents()
+        visible = [
+            self.window.table.item(r, 0).text()
+            for r in range(self.window.table.rowCount())
+            if not self.window.table.isRowHidden(r)
+        ]
+        self.assertEqual(visible, ["degraded.example"])
+
+        self.window.filter_down_btn.click()
+        self.application.processEvents()
+        visible_down = [
+            self.window.table.item(r, 0).text()
+            for r in range(self.window.table.rowCount())
+            if not self.window.table.isRowHidden(r)
+        ]
+        self.assertEqual(visible_down, ["down.example"])
+
+        self.window.filter_all_btn.click()
+        self.window.search_box.setText("ok.")
+        self.application.processEvents()
+        visible_search = [
+            self.window.table.item(r, 0).text()
+            for r in range(self.window.table.rowCount())
+            if not self.window.table.isRowHidden(r)
+        ]
+        self.assertEqual(visible_search, ["ok.example"])
+
+    def test_embedded_inspector_and_live_event_feed(self):
+        from core import create_host_record
+
+        host = "edge-1.example"
+        self.window._run_id = 79
+        self.window.is_monitoring = True
+        self.window.host_data[host] = create_host_record(host, 60)
+
+        self.window._handle_probe_result(79, host, ProbeResult("No ICMP Reply"))
+        self.window._handle_probe_result(79, host, ProbeResult("Connected", 165.0))
+        self.window.refresh_dashboard()
+
+        self.window.table.selectRow(0)
+        self.application.processEvents()
+        self.assertEqual(self.window.inspector_panel.host_label.text(), host)
+        self.assertEqual(self.window.inspector_panel._val_labels["down_events"].text(), "1")
+        self.assertNotEqual(self.window.inspector_panel._val_labels["p95"].text(), "—")
+        self.assertNotEqual(self.window.inspector_panel._val_labels["p99"].text(), "—")
+
+        events = [
+            (self.window.events_table.item(r, 1).text(), self.window.events_table.item(r, 3).text())
+            for r in range(self.window.events_table.rowCount())
+        ]
+        self.assertTrue(any(lvl == "ERR" and "down" in msg.lower() for lvl, msg in events))
+        self.assertTrue(any(lvl == "OK" and "recovered" in msg.lower() for lvl, msg in events))
+        self.assertTrue(any(lvl == "WARN" and "spike" in msg.lower() for lvl, msg in events))
+
+    def test_chart_modes_p95_line_and_layout_toggles(self):
+        from core import create_host_record
+
+        self.window._run_id = 80
+        self.window.is_monitoring = True
+        for h, lat in (("fast.example", 8.0), ("slow.example", 140.0), ("mid.example", 45.0)):
+            self.window.host_data[h] = create_host_record(h, 60)
+            self.window._handle_probe_result(80, h, ProbeResult("Connected", lat))
+        self.window.refresh_dashboard()
+
+        self.window.chart_worst_btn.click()
+        self.application.processEvents()
+        self.assertEqual(list(self.window.chart.history.keys())[0], "slow.example")
+
+        self.window.table.selectRow(0)
+        self.window.chart_sel_btn.click()
+        self.application.processEvents()
+        self.assertEqual(len(self.window.chart.history), 1)
+
+        self.window.p95_toggle_btn.click()
+        self.assertFalse(self.window.chart._show_p95_line)
+        self.window.chart.resize(640, 300)
+        for dark in (True, False):
+            self.window.chart.set_dark(dark)
+            self.assertFalse(self.window.chart.grab().isNull())
+
+        self.window.show()
+        self.application.processEvents()
+        self.window.toggle_config_btn.click()
+        self.assertFalse(self.window.config_card.isVisible())
+        self.assertEqual(self.window.toggle_config_btn.text(), "Config ▾")
+        self.window.toggle_config_btn.click()
+        self.assertTrue(self.window.config_card.isVisible())
+
+        self.window.density_btn.click()
+        self.assertEqual(self.window.density_btn.text(), "Comfort")
+        self.assertEqual(self.window.table.verticalHeader().defaultSectionSize(), 32)
+        self.window.density_btn.click()
+        self.assertEqual(self.window.density_btn.text(), "Compact")
+        self.assertEqual(self.window.table.verticalHeader().defaultSectionSize(), 25)
+
 
 if __name__ == "__main__":
     unittest.main()

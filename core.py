@@ -86,7 +86,12 @@ def create_host_record(host: str, history_points: int = 60) -> dict:
         "last_status": None,
         "last_error": None,
         "consecutive_fails": 0,
+        "max_consecutive_fails": 0,
+        "down_events": 0,
+        "last_latency": None,
         "last_down_time": "-",
+        "last_up_time": "-",
+        "last_seen_time": "-",
         "last_dns_error_time": "-",
     }
 
@@ -123,8 +128,10 @@ def record_probe_result(
     sequence = data["checks"]
     ts = timestamp if timestamp is not None else time.strftime("%Y-%m-%d %H:%M:%S")
     status = result.status
+    prev_status = data.get("last_status")
     data["last_status"] = status
     data["last_error"] = result.error
+    data["last_seen_time"] = ts
 
     latency: float | None = None
     if status == "Connected" and result.latency_ms is not None and result.packet_sent:
@@ -136,6 +143,8 @@ def record_probe_result(
         data["min_latency"] = latency if data["min_latency"] is None else min(data["min_latency"], latency)
         data["max_latency"] = latency if data["max_latency"] is None else max(data["max_latency"], latency)
         data["consecutive_fails"] = 0
+        data["last_latency"] = latency
+        data["last_up_time"] = ts
         latency_text = f"{latency:.2f} ms"
         timeline = f"[{ts}] Seq {sequence}: Success — Latency {latency:.2f} ms"
         log_result = (sequence, ts, "Success", latency)
@@ -143,8 +152,12 @@ def record_probe_result(
         if result.packet_sent:
             data["latencies"].append(None)
         data["consecutive_fails"] += 1
+        data["max_consecutive_fails"] = max(data.get("max_consecutive_fails", 0), data["consecutive_fails"])
+        data["last_latency"] = None
         if is_down_status(status):
             data["last_down_time"] = ts
+            if not is_down_status(prev_status):
+                data["down_events"] = data.get("down_events", 0) + 1
         elif status == "DNS Error":
             data["last_dns_error_time"] = ts
         latency_text = "—"

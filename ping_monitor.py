@@ -4,17 +4,19 @@ Ping Check Enhanced - Multi-Host Network Monitor (Pure PySide6)
 Professional Desktop Edition
 """
 
+from collections import deque
 import csv
 import json
 import math
 import os
 import re
+import signal
 import sys
 import tempfile
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Slot, QSize, QTimer, QPointF, QRectF, QThreadPool
+from PySide6.QtCore import Qt, Slot, Signal, QSize, QTimer, QPointF, QRectF, QThreadPool
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QIcon, QPainter, QPen,
     QLinearGradient, QPainterPath, QPixmap, QPolygonF, QFontDatabase, QKeySequence,
@@ -24,6 +26,7 @@ from PySide6.QtWidgets import (
     QGridLayout, QSplitter, QFileDialog, QAbstractItemView, QHeaderView,
     QTableWidget, QTableWidgetItem, QLineEdit, QDialog, QTextEdit,
     QPushButton, QSpinBox, QDoubleSpinBox, QFrame, QMessageBox, QMenu,
+    QStyledItemDelegate, QStyleOptionViewItem, QStyle, QTabWidget, QButtonGroup,
 )
 from core import (
     build_summary_info,
@@ -41,6 +44,7 @@ from probes import (
     MAX_CONCURRENT_PROBES,
     ProbeResult,
     ProbeTask,
+    calculate_percentile,
     calculate_rfc3550_jitter,
     normalize_targets,
 )
@@ -53,36 +57,37 @@ def _theme_tokens(dark: bool) -> dict[str, str]:
     """Return WCAG 2.1 AA compliant surface, text, border, and status color tokens."""
     if dark:
         return {
-            "bg_main": "#15171e",
-            "bg_card": "#1c1f28",
-            "bg_elevated": "#242834",
-            "bg_hover": "#2d3242",
-            "bg_pressed": "#1a1d26",
-            "bg_input": "#191c25",
-            "bg_table": "#181a23",
-            "bg_table_alt": "#1c1f2a",
-            "header_bg": "#212530",
-            "text_main": "#f7f8f8",
-            "text_muted": "#9ba1ab",
-            "text_caption": "#949ba6",
+            "bg_main": "#0f1219",
+            "bg_card": "#161b26",
+            "bg_elevated": "#1e2534",
+            "bg_hover": "#273044",
+            "bg_pressed": "#141924",
+            "bg_input": "#121620",
+            "bg_table": "#121620",
+            "bg_table_alt": "#161b27",
+            "header_bg": "#1c2230",
+            "text_main": "#f3f5f8",
+            "text_muted": "#a3adc0",
+            "text_caption": "#9aa4b4",
             "border_subtle": "rgba(255, 255, 255, 0.09)",
             "border_highlight": "rgba(255, 255, 255, 0.22)",
-            "border_focus": "#7c87f2",
+            "border_focus": "#818cf8",
             "grid": "rgba(255, 255, 255, 0.05)",
             "status_ok": "#34d399",
             "status_warn": "#fbbf24",
             "status_err": "#fb7185",
-            "log_bg": "#0c0e14",
-            "log_fg": "#57c1ff",
+            "status_info": "#38bdf8",
+            "log_bg": "#0b0e14",
+            "log_fg": "#60c5ff",
             "row_hover": "rgba(255, 255, 255, 0.05)",
-            "row_selected": "rgba(94, 106, 210, 0.28)",
-            "disabled_bg": "#181a22",
-            "disabled_fg": "#838b99",
-            "scroll_handle": "#2d3242",
-            "scroll_hover": "#434a60",
-            "accent": "#5e6ad2",
-            "accent_hover": "#717ce0",
-            "accent_pressed": "#4a55b8",
+            "row_selected": "rgba(99, 102, 241, 0.28)",
+            "disabled_bg": "#161a24",
+            "disabled_fg": "#8893a5",
+            "scroll_handle": "#2d3548",
+            "scroll_hover": "#434f6b",
+            "accent": "#6366f1",
+            "accent_hover": "#7578f5",
+            "accent_pressed": "#4f52d6",
         }
     return {
         "bg_main": "#f8f9fa",
@@ -104,6 +109,7 @@ def _theme_tokens(dark: bool) -> dict[str, str]:
         "status_ok": "#15803d",
         "status_warn": "#b45309",
         "status_err": "#be123c",
+        "status_info": "#0284c7",
         "log_bg": "#ffffff",
         "log_fg": "#0369a1",
         "row_hover": "rgba(15, 23, 42, 0.04)",
@@ -313,40 +319,14 @@ class HostDetailDialog(QDialog):
         header_row.addWidget(self.status_pill)
         layout.addLayout(header_row)
 
-        # Metric Stats Cards (2x4 Grid with clean elevated containers)
+        # Metric Stats Cards (3x4 Grid with clean elevated containers)
         stats_frame = QFrame()
         stats_frame.setObjectName("detailStatsFrame")
         stats_layout = QGridLayout(stats_frame)
         stats_layout.setContentsMargins(12, 12, 12, 12)
         stats_layout.setSpacing(10)
 
-        sent, received, loss_pct, min_lat, max_lat, avg_lat = compute_host_stats(self.data)
-        valid_latencies = [l for l in self.data.get("latencies", []) if l is not None and l >= 0]
-        if min_lat is None and valid_latencies:
-            min_lat = min(valid_latencies)
-            max_lat = max(valid_latencies)
-            avg_lat = sum(valid_latencies) / len(valid_latencies)
-        stats = [
-            ("Packets Sent", sent),
-            ("Packets Received", received),
-            ("Packet Loss", f"{loss_pct}%" if loss_pct is not None else "n/a"),
-            ("Recent Samples", len(valid_latencies)),
-        ]
-        if min_lat is not None:
-            rfc_jitter = calculate_rfc3550_jitter(valid_latencies)
-            stats.extend([
-                ("Min Latency", f"{min_lat:.2f} ms"),
-                ("Max Latency", f"{max_lat:.2f} ms"),
-                ("Avg Latency", f"{avg_lat:.2f} ms"),
-                ("RFC Jitter", f"{rfc_jitter:.2f} ms"),
-            ])
-        else:
-            stats.extend([
-                ("Min Latency", "—"),
-                ("Max Latency", "—"),
-                ("Avg Latency", "—"),
-                ("RFC Jitter", "—"),
-            ])
+        stats = self._compute_stats_list()
 
         self._stat_val_labels = {}
         for i, (label, value) in enumerate(stats):
@@ -373,6 +353,7 @@ class HostDetailDialog(QDialog):
         layout.addWidget(stats_frame)
 
         has_down = bool(self.data.get("last_down_time") and self.data.get("last_down_time") != "-")
+        last_up = self.data.get("last_up_time", "-")
         self.down_banner = QFrame()
         self.down_banner.setObjectName("detailDownBanner")
         down_layout = QHBoxLayout(self.down_banner)
@@ -383,8 +364,9 @@ class HostDetailDialog(QDialog):
         self.down_icon_lbl.setPixmap(_make_vector_icon("warning", t_init["status_err"], 15).pixmap(15, 15))
         self.down_icon_lbl.setFixedSize(16, 16)
         down_layout.addWidget(self.down_icon_lbl)
+        up_suffix = f"   •   Last Up: {last_up}" if last_up and last_up != "-" else ""
         self.down_lbl = QLabel(
-            f"Last Down Event Recorded: {self.data.get('last_down_time', '-')}"
+            f"Last Down Event Recorded: {self.data.get('last_down_time', '-')}{up_suffix}"
         )
         self.down_lbl.setTextFormat(Qt.PlainText)
         self.down_lbl.setObjectName("detailDownLabel")
@@ -450,6 +432,46 @@ class HostDetailDialog(QDialog):
             'font-family: "Segoe UI", system-ui, sans-serif;'
         )
 
+    def _compute_stats_list(self) -> list[tuple[str, object]]:
+        sent, received, loss_pct, min_lat, max_lat, avg_lat = compute_host_stats(self.data)
+        valid_latencies = [l for l in self.data.get("latencies", []) if l is not None and l >= 0]
+        if min_lat is None and valid_latencies:
+            min_lat = min(valid_latencies)
+            max_lat = max(valid_latencies)
+            avg_lat = sum(valid_latencies) / len(valid_latencies)
+        stats: list[tuple[str, object]] = [
+            ("Packets Sent", sent),
+            ("Packets Received", received),
+            ("Packet Loss", f"{loss_pct}%" if loss_pct is not None else "n/a"),
+            ("Recent Samples", len(valid_latencies)),
+        ]
+        if min_lat is not None:
+            rfc_jitter = calculate_rfc3550_jitter(valid_latencies)
+            p95_val = calculate_percentile(valid_latencies, 95.0)
+            p99_val = calculate_percentile(valid_latencies, 99.0)
+            stats.extend([
+                ("Min Latency", f"{min_lat:.2f} ms"),
+                ("Max Latency", f"{max_lat:.2f} ms"),
+                ("Avg Latency", f"{avg_lat:.2f} ms"),
+                ("RFC Jitter", f"{rfc_jitter:.2f} ms"),
+                ("P95 Latency", f"{p95_val:.2f} ms"),
+                ("P99 Latency", f"{p99_val:.2f} ms"),
+            ])
+        else:
+            stats.extend([
+                ("Min Latency", "—"),
+                ("Max Latency", "—"),
+                ("Avg Latency", "—"),
+                ("RFC Jitter", "—"),
+                ("P95 Latency", "—"),
+                ("P99 Latency", "—"),
+            ])
+        stats.extend([
+            ("Down Events", self.data.get("down_events", 0)),
+            ("Max Fail Streak", self.data.get("max_consecutive_fails", self.data.get("consecutive_fails", 0))),
+        ])
+        return stats
+
     def _refresh_live_data(self):
         parent = self.parent()
         if not parent or not hasattr(parent, "host_data"):
@@ -462,34 +484,7 @@ class HostDetailDialog(QDialog):
         status = raw_status if raw_status else "Queued"
         self._update_status_pill(status)
 
-        sent, received, loss_pct, min_lat, max_lat, avg_lat = compute_host_stats(self.data)
-        valid_latencies = [l for l in self.data.get("latencies", []) if l is not None and l >= 0]
-        if min_lat is None and valid_latencies:
-            min_lat = min(valid_latencies)
-            max_lat = max(valid_latencies)
-            avg_lat = sum(valid_latencies) / len(valid_latencies)
-        stats = [
-            ("Packets Sent", sent),
-            ("Packets Received", received),
-            ("Packet Loss", f"{loss_pct}%" if loss_pct is not None else "n/a"),
-            ("Recent Samples", len(valid_latencies)),
-        ]
-        if min_lat is not None:
-            rfc_jitter = calculate_rfc3550_jitter(valid_latencies)
-            stats.extend([
-                ("Min Latency", f"{min_lat:.2f} ms"),
-                ("Max Latency", f"{max_lat:.2f} ms"),
-                ("Avg Latency", f"{avg_lat:.2f} ms"),
-                ("RFC Jitter", f"{rfc_jitter:.2f} ms"),
-            ])
-        else:
-            stats.extend([
-                ("Min Latency", "—"),
-                ("Max Latency", "—"),
-                ("Avg Latency", "—"),
-                ("RFC Jitter", "—"),
-            ])
-        for k, v in stats:
+        for k, v in self._compute_stats_list():
             if k in self._stat_val_labels:
                 self._stat_val_labels[k].setText(str(v))
 
@@ -497,7 +492,9 @@ class HostDetailDialog(QDialog):
         if self.down_banner is not None:
             self.down_banner.setVisible(has_down)
             if has_down and self.down_lbl is not None:
-                self.down_lbl.setText(f"Last Down Event Recorded: {self.data['last_down_time']}")
+                last_up = self.data.get("last_up_time", "-")
+                up_suffix = f"   •   Last Up: {last_up}" if last_up and last_up != "-" else ""
+                self.down_lbl.setText(f"Last Down Event Recorded: {self.data['last_down_time']}{up_suffix}")
 
         logs = self.data.get("timeline_stats", [])
         new_text = "\n".join(logs[-50:]) if logs else "No timeline logs available."
@@ -1023,6 +1020,7 @@ class DNSIssuesDialog(QDialog):
 # Latency Chart
 # ---------------------------------------------------------------------------
 class LatencyChart(QWidget):
+    host_clicked = Signal(str)
     MAX_HOSTS = 20
     COLORS_DARK = [
         "#6e7bf2",  # 1. Indigo
@@ -1080,8 +1078,11 @@ class LatencyChart(QWidget):
         self._next_color_idx = 0
         self._selected_host: str | None = None
         self._hover_pos: QPointF | None = None
+        self._show_p95_line: bool = True
+        self._mode_label: str = ""
+        self._legend_hit_rects: list[tuple[QRectF, str]] = []
         self.setMouseTracking(True)
-        self.setMinimumSize(240, 240)
+        self.setMinimumSize(240, 220)
 
     def _color_idx_for_host(self, host: str) -> int:
         idx = self._host_color_map.get(host)
@@ -1107,6 +1108,14 @@ class LatencyChart(QWidget):
         self._dark = dark
         self.update()
 
+    def set_show_p95_line(self, enabled: bool):
+        self._show_p95_line = bool(enabled)
+        self.update()
+
+    def set_mode_label(self, label: str):
+        self._mode_label = label
+        self.update()
+
     def set_selected_host(self, host: str | None):
         if host != self._selected_host:
             self._selected_host = host
@@ -1125,6 +1134,15 @@ class LatencyChart(QWidget):
                     break
         self.total_candidates = total_candidates if total_candidates is not None else len(host_data)
         self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            pos = event.position()
+            for rect, host in self._legend_hit_rects:
+                if rect.contains(pos):
+                    self.host_clicked.emit(host)
+                    break
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
         self._hover_pos = event.position()
@@ -1158,20 +1176,23 @@ class LatencyChart(QWidget):
         drop_color = QColor(t["status_err"])
         colors = self.COLORS_DARK if dark else self.COLORS_LIGHT
 
+        self._legend_hit_rects = []
         painter.fillRect(self.rect(), bg)
         painter.setPen(title_color)
         title_font = QFont("Segoe UI", 9, QFont.Bold)
         title_font.setStyleHint(QFont.SansSerif)
         title_font.setLetterSpacing(QFont.AbsoluteSpacing, 0.4)
         painter.setFont(title_font)
-        if self.total_candidates > self.MAX_HOSTS:
-            painter.drawText(16, 22, f"LATENCY TELEMETRY TRACE (FIRST {self.MAX_HOSTS} OF {self.total_candidates} HOSTS)")
+        mode_tag = f" • {self._mode_label}" if self._mode_label else ""
+        if self.total_candidates > self.MAX_HOSTS and not self._mode_label:
+            title_txt = f"LATENCY TELEMETRY TRACE (FIRST {self.MAX_HOSTS} OF {self.total_candidates} HOSTS)"
         else:
-            painter.drawText(16, 22, "LATENCY TELEMETRY TRACE")
+            title_txt = f"LATENCY TELEMETRY TRACE{mode_tag}"
+        painter.drawText(14, 20, title_txt)
 
         n_hosts = len(self.history)
         legend_w = 196 if n_hosts else 0
-        left_axis, top_m, bottom_m, right_gap = 56, 38, 32, 10
+        left_axis, top_m, bottom_m, right_gap = 56, 32, 28, 10
         plot = self.rect().adjusted(left_axis, top_m, -(legend_w + right_gap + 6), -bottom_m)
         legend_rect = QRectF(
             self.width() - legend_w - right_gap,
@@ -1191,6 +1212,18 @@ class LatencyChart(QWidget):
 
         valid = [v for vals in self.history.values() for v in vals if v is not None and v >= 0]
         max_latency = max(10.0, (max(valid) if valid else 10.0) * 1.15)
+
+        if valid:
+            p95_all = calculate_percentile(valid, 95.0)
+            avg_all = sum(valid) / len(valid)
+            min_all = min(valid)
+            painter.setPen(axis_text)
+            painter.setFont(QFont("Consolas", 8))
+            painter.drawText(
+                QRectF(left_axis, 6, max(100.0, self.width() - left_axis - right_gap), 18),
+                Qt.AlignRight | Qt.AlignVCenter,
+                f"Min {min_all:.1f}  •  Avg {avg_all:.1f}  •  P95 {p95_all:.1f} ms",
+            )
 
         # Draw grid lines and WCAG AA Y-axis labels
         grid_pen = QPen(grid_color)
@@ -1217,6 +1250,34 @@ class LatencyChart(QWidget):
 
         x_slots = max(2, max((len(v) for v in self.history.values()), default=2))
         has_selection = bool(self._selected_host and self._selected_host in self.history)
+
+        # Optional P95 reference line across the plot area
+        if self._show_p95_line and valid:
+            p95_source = (
+                [v for v in self.history[self._selected_host] if v is not None and v >= 0]
+                if has_selection
+                else valid
+            )
+            if p95_source:
+                p95_ref = calculate_percentile(p95_source, 95.0)
+                clamped_p95 = max(0.0, min(float(p95_ref), max_latency))
+                p95_y = plot.bottom() - plot.height() * clamped_p95 / max_latency
+                p95_color = QColor(t["status_warn"])
+                p95_pen = QPen(p95_color)
+                p95_pen.setWidthF(1.1)
+                p95_pen.setStyle(Qt.DashLine)
+                painter.setPen(p95_pen)
+                painter.drawLine(QPointF(plot.left(), p95_y), QPointF(plot.right(), p95_y))
+                pill_w, pill_h = 74.0, 15.0
+                pill_y = max(plot.top() + 2.0, min(p95_y - pill_h / 2.0, plot.bottom() - pill_h - 2.0))
+                pill_rect = QRectF(plot.right() - pill_w - 6.0, pill_y, pill_w, pill_h)
+                pill_bg = QColor(t["bg_card"])
+                pill_bg.setAlpha(225)
+                painter.setPen(QPen(p95_color, 0.9))
+                painter.setBrush(QBrush(pill_bg))
+                painter.drawRoundedRect(pill_rect, 4.0, 4.0)
+                painter.setFont(QFont("Consolas", 7, QFont.Bold))
+                painter.drawText(pill_rect, Qt.AlignCenter, f"P95 {p95_ref:.1f}ms")
 
         # Draw non-selected hosts first, selected host last on top
         ordered_items = sorted(
@@ -1385,8 +1446,15 @@ class LatencyChart(QWidget):
         val_font.setStyleHint(QFont.Monospace)
         for idx, (host, values) in enumerate(shown):
             ly = legend_rect.top() + 12 + idx * row_h
+            hit_rect = QRectF(legend_rect.left() + 2, ly - 10, legend_w - 4, row_h)
+            self._legend_hit_rects.append((hit_rect, host))
             color = self._color_for_host(host, colors)
             is_sel = host == self._selected_host
+            if is_sel:
+                sel_bg = QColor("#252d43") if dark else QColor("#dfe3fb")
+                painter.setPen(QPen(QColor(t["accent"]), 1.0))
+                painter.setBrush(QBrush(sel_bg))
+                painter.drawRoundedRect(hit_rect, 4.0, 4.0)
             lx = legend_rect.left() + 8
             painter.setBrush(QBrush(color))
             painter.setPen(Qt.NoPen)
@@ -1432,6 +1500,371 @@ class LatencyChart(QWidget):
 
 
 # ---------------------------------------------------------------------------
+# Sparkline Delegate & Embedded Host Inspector Panel
+# ---------------------------------------------------------------------------
+class SparklineDelegate(QStyledItemDelegate):
+    """Render compact inline latency sparkline + drop ticks inside table Trend column."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._dark = True
+
+    def set_dark(self, dark: bool):
+        self._dark = dark
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index):
+        self.initStyleOption(option, index)
+        painter.save()
+        if option.widget is not None:
+            option.widget.style().drawPrimitive(QStyle.PE_PanelItemViewItem, option, painter, option.widget)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        t = _theme_tokens(self._dark)
+        samples = index.data(Qt.UserRole + 1)
+        status = index.data(Qt.UserRole + 2) or ""
+
+        rect = option.rect.adjusted(5, 4, -5, -4)
+        if rect.width() < 12 or rect.height() < 6:
+            painter.restore()
+            return
+
+        if not samples:
+            painter.setPen(QColor(t["text_caption"]))
+            painter.drawText(rect, Qt.AlignCenter, "—")
+            painter.restore()
+            return
+
+        recent = list(samples)[-30:]
+        valid = [float(v) for v in recent if v is not None and v >= 0]
+
+        # Subtle baseline
+        base_pen = QPen(QColor(255, 255, 255, 18) if self._dark else QColor(15, 23, 42, 20), 1.0)
+        painter.setPen(base_pen)
+        painter.drawLine(QPointF(rect.left(), rect.bottom()), QPointF(rect.right(), rect.bottom()))
+
+        if is_down_status(status) or (valid and len(valid) < len(recent) * 0.7):
+            line_color = QColor(t["status_err"])
+        elif valid and (max(valid) >= 150.0 or (sum(valid) / len(valid)) >= 100.0 or len(valid) < len(recent)):
+            line_color = QColor(t["status_warn"])
+        else:
+            line_color = QColor(t["status_ok"])
+
+        n = len(recent)
+        min_v = min(valid) if valid else 0.0
+        max_v = max(valid) if valid else 1.0
+        span = max(1.0, max_v - min_v)
+
+        segments: list[list[QPointF]] = []
+        current_seg: list[QPointF] = []
+        drop_xs: list[float] = []
+
+        for idx, val in enumerate(recent):
+            x = rect.left() if n == 1 else rect.left() + rect.width() * idx / (n - 1)
+            if val is None:
+                drop_xs.append(x)
+                if current_seg:
+                    segments.append(current_seg)
+                    current_seg = []
+            else:
+                norm = 0.5 if max_v == min_v else (float(val) - min_v) / span
+                y = rect.bottom() - 2.0 - norm * max(2.0, rect.height() - 4.0)
+                current_seg.append(QPointF(x, y))
+        if current_seg:
+            segments.append(current_seg)
+
+        pen = QPen(line_color, 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen)
+        for seg in segments:
+            if len(seg) >= 2:
+                for i in range(1, len(seg)):
+                    painter.drawLine(seg[i - 1], seg[i])
+            elif len(seg) == 1:
+                painter.setBrush(QBrush(line_color))
+                painter.drawEllipse(seg[0], 1.6, 1.6)
+                painter.setBrush(Qt.NoBrush)
+
+        if drop_xs:
+            drop_pen = QPen(QColor(t["status_err"]), 1.4)
+            painter.setPen(drop_pen)
+            for dx in drop_xs:
+                painter.drawLine(QPointF(dx, rect.bottom() - 5.0), QPointF(dx, rect.bottom()))
+
+        painter.restore()
+
+
+class HostInspectorPanel(QWidget):
+    """Embedded live telemetry inspector for the currently selected host."""
+
+    popout_requested = Signal(str)
+
+    METRIC_KEYS = (
+        ("Sent", "sent"),
+        ("Received", "received"),
+        ("Loss %", "loss"),
+        ("Consec Fails", "fails"),
+        ("Min RTT", "min"),
+        ("Avg RTT", "avg"),
+        ("Max RTT", "max"),
+        ("Max Streak", "max_streak"),
+        ("P95 RTT", "p95"),
+        ("P99 RTT", "p99"),
+        ("RFC Jitter", "jitter"),
+        ("Down Events", "down_events"),
+    )
+
+    def __init__(self, dark: bool = True, parent=None):
+        super().__init__(parent)
+        self._dark = dark
+        self._host: str | None = None
+        self._data: dict | None = None
+        self._last_pill_state = None
+        self._val_labels: dict[str, QLabel] = {}
+        self._build_ui()
+        self.set_dark(dark)
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+
+        self.host_label = QLabel("Select a host row or legend entry")
+        self.host_label.setObjectName("inspectorHostTitle")
+        self.host_label.setTextFormat(Qt.PlainText)
+        hdr.addWidget(self.host_label, 1)
+
+        self.status_pill = QLabel("—")
+        self.status_pill.setTextFormat(Qt.PlainText)
+        hdr.addWidget(self.status_pill)
+
+        self.copy_btn = QPushButton("Copy")
+        self.copy_btn.setObjectName("miniToolBtn")
+        self.copy_btn.setCursor(Qt.PointingHandCursor)
+        self.copy_btn.setFixedHeight(24)
+        self.copy_btn.setEnabled(False)
+        self.copy_btn.clicked.connect(self._copy_stats)
+        hdr.addWidget(self.copy_btn)
+
+        self.popout_btn = QPushButton("Pop Out")
+        self.popout_btn.setObjectName("miniToolBtn")
+        self.popout_btn.setCursor(Qt.PointingHandCursor)
+        self.popout_btn.setFixedHeight(24)
+        self.popout_btn.setEnabled(False)
+        self.popout_btn.clicked.connect(lambda: self._host and self.popout_requested.emit(self._host))
+        hdr.addWidget(self.popout_btn)
+        root.addLayout(hdr)
+
+        grid_frame = QFrame()
+        grid_frame.setObjectName("inspectorGridFrame")
+        grid = QGridLayout(grid_frame)
+        grid.setContentsMargins(6, 6, 6, 6)
+        grid.setSpacing(5)
+
+        for idx, (label_text, key) in enumerate(self.METRIC_KEYS):
+            r, c = idx // 4, idx % 4
+            cell = QFrame()
+            cell.setObjectName("inspectorCell")
+            cl = QVBoxLayout(cell)
+            cl.setContentsMargins(7, 4, 7, 4)
+            cl.setSpacing(1)
+            lbl = QLabel(label_text.upper())
+            lbl.setObjectName("inspectorCellLabel")
+            lbl.setTextFormat(Qt.PlainText)
+            val = QLabel("—")
+            val.setObjectName("inspectorCellValue")
+            val.setTextFormat(Qt.PlainText)
+            cl.addWidget(lbl)
+            cl.addWidget(val)
+            self._val_labels[key] = val
+            grid.addWidget(cell, r, c)
+        root.addWidget(grid_frame)
+
+        self.meta_label = QLabel("Last Up: —   •   Last Down: —")
+        self.meta_label.setObjectName("inspectorMeta")
+        self.meta_label.setTextFormat(Qt.PlainText)
+        root.addWidget(self.meta_label)
+
+        self.timeline_text = QTextEdit()
+        self.timeline_text.setObjectName("inspectorLog")
+        self.timeline_text.setReadOnly(True)
+        self.timeline_text.setPlaceholderText("Live probe stream for the selected host will appear here...")
+        root.addWidget(self.timeline_text, 1)
+
+    def set_dark(self, dark: bool):
+        self._dark = dark
+        self._last_pill_state = None
+        t = _theme_tokens(dark)
+        self.setStyleSheet(f"""
+            QLabel#inspectorHostTitle {{
+                color: {t["text_main"]};
+                font-family: "Consolas", monospace;
+                font-size: 13px;
+                font-weight: 700;
+            }}
+            QFrame#inspectorGridFrame {{
+                background-color: {t["bg_table"]};
+                border: 1px solid {t["border_subtle"]};
+                border-radius: 7px;
+            }}
+            QFrame#inspectorCell {{
+                background-color: {t["bg_elevated"]};
+                border: 1px solid {t["border_subtle"]};
+                border-radius: 5px;
+            }}
+            QLabel#inspectorCellLabel {{
+                color: {t["text_caption"]};
+                font-size: 9px;
+                font-weight: 700;
+                letter-spacing: 0.4px;
+            }}
+            QLabel#inspectorCellValue {{
+                color: {t["text_main"]};
+                font-family: "Consolas", monospace;
+                font-size: 12px;
+                font-weight: 700;
+            }}
+            QLabel#inspectorMeta {{
+                color: {t["text_muted"]};
+                font-family: "Consolas", monospace;
+                font-size: 10px;
+            }}
+            QTextEdit#inspectorLog {{
+                background-color: {t["log_bg"]};
+                color: {t["log_fg"]};
+                border: 1px solid {t["border_subtle"]};
+                border-radius: 6px;
+                padding: 6px;
+                font-family: "Consolas", monospace;
+                font-size: 11px;
+            }}
+            QPushButton#miniToolBtn {{
+                background-color: {t["bg_elevated"]};
+                color: {t["text_main"]};
+                border: 1px solid {t["border_subtle"]};
+                border-radius: 5px;
+                font-size: 11px;
+                font-weight: 600;
+                padding: 2px 10px;
+            }}
+            QPushButton#miniToolBtn:hover {{
+                background-color: {t["bg_hover"]};
+                border-color: {t["border_highlight"]};
+            }}
+            QPushButton#miniToolBtn:disabled {{
+                color: {t["disabled_fg"]};
+                background-color: {t["disabled_bg"]};
+            }}
+        """)
+        if self._data is not None:
+            self.refresh(self._data)
+        else:
+            self._update_status_pill("Idle")
+
+    def _update_status_pill(self, status: str):
+        state = (status, self._dark)
+        if state == self._last_pill_state:
+            return
+        self._last_pill_state = state
+        t = _theme_tokens(self._dark)
+        if status == "Connected":
+            col, bg, bd = t["status_ok"], "rgba(52, 211, 153, 0.14)" if self._dark else "#dcfce7", "rgba(52, 211, 153, 0.40)" if self._dark else "#86efac"
+        elif status in ("Queued", "Idle", "—"):
+            col, bg, bd = t["text_muted"], "rgba(155, 161, 171, 0.14)" if self._dark else "#f1f5f9", "rgba(155, 161, 171, 0.35)" if self._dark else "#cbd5e1"
+        elif status in ("No ICMP Reply", "DNS Error"):
+            col, bg, bd = t["status_warn"], "rgba(251, 191, 36, 0.14)" if self._dark else "#fef3c7", "rgba(251, 191, 36, 0.40)" if self._dark else "#f59e0b"
+        else:
+            col, bg, bd = t["status_err"], "rgba(251, 113, 133, 0.14)" if self._dark else "#ffe4e6", "rgba(251, 113, 133, 0.40)" if self._dark else "#fda4af"
+        self.status_pill.setText(status)
+        self.status_pill.setStyleSheet(
+            f"background: {bg}; color: {col}; border: 1px solid {bd}; border-radius: 5px; "
+            "font-weight: 700; font-size: 10px; padding: 2px 8px;"
+        )
+
+    def set_host(self, host: str | None, data: dict | None):
+        self._host = host
+        self._data = data
+        if not host or not data:
+            self.host_label.setText("Select a host row or legend entry")
+            self.copy_btn.setEnabled(False)
+            self.popout_btn.setEnabled(False)
+            self._update_status_pill("—")
+            for lbl in self._val_labels.values():
+                lbl.setText("—")
+            self.meta_label.setText("Last Up: —   •   Last Down: —")
+            self.timeline_text.clear()
+            return
+        self.host_label.setText(host)
+        self.copy_btn.setEnabled(True)
+        self.popout_btn.setEnabled(True)
+        self.refresh(data)
+
+    def refresh(self, data: dict | None):
+        if not data or not self._host:
+            return
+        self._data = data
+        status = data.get("last_status") or "Queued"
+        self._update_status_pill(status)
+
+        sent, received, loss_pct, min_lat, max_lat, avg_lat = compute_host_stats(data)
+        valid = [float(v) for v in data.get("latencies", []) if v is not None and v >= 0]
+        if min_lat is None and valid:
+            min_lat = min(valid)
+            max_lat = max(valid)
+            avg_lat = sum(valid) / len(valid)
+
+        self._val_labels["sent"].setText(str(sent))
+        self._val_labels["received"].setText(str(received))
+        self._val_labels["loss"].setText(f"{loss_pct:.1f}%" if loss_pct is not None else "n/a")
+        self._val_labels["fails"].setText(str(data.get("consecutive_fails", 0)))
+        self._val_labels["max_streak"].setText(str(data.get("max_consecutive_fails", data.get("consecutive_fails", 0))))
+        self._val_labels["down_events"].setText(str(data.get("down_events", 0)))
+
+        if min_lat is not None and valid:
+            p95 = calculate_percentile(valid, 95.0)
+            p99 = calculate_percentile(valid, 99.0)
+            jit = calculate_rfc3550_jitter(valid)
+            self._val_labels["min"].setText(f"{min_lat:.2f} ms")
+            self._val_labels["avg"].setText(f"{avg_lat:.2f} ms")
+            self._val_labels["max"].setText(f"{max_lat:.2f} ms")
+            self._val_labels["p95"].setText(f"{p95:.2f} ms")
+            self._val_labels["p99"].setText(f"{p99:.2f} ms")
+            self._val_labels["jitter"].setText(f"{jit:.2f} ms")
+        else:
+            for k in ("min", "avg", "max", "p95", "p99", "jitter"):
+                self._val_labels[k].setText("—")
+
+        last_up = data.get("last_up_time", "-")
+        last_down = data.get("last_down_time", "-")
+        err = data.get("last_error")
+        meta = f"Last Up: {last_up}   •   Last Down: {last_down}"
+        if err:
+            meta += f"   •   Error: {err}"
+        self.meta_label.setText(meta)
+
+        logs = data.get("timeline_stats", [])
+        new_text = "\n".join(logs[-80:]) if logs else "No timeline logs yet."
+        if self.timeline_text.toPlainText() != new_text:
+            sb = self.timeline_text.verticalScrollBar()
+            at_bottom = sb.value() >= max(0, sb.maximum() - 4)
+            self.timeline_text.setPlainText(new_text)
+            if at_bottom:
+                sb.setValue(sb.maximum())
+
+    def _copy_stats(self):
+        if not self._host or not self._data:
+            return
+        lines = [f"Host: {self._host} ({self._data.get('last_status') or 'Queued'})"]
+        for title, key in self.METRIC_KEYS:
+            lines.append(f"{title}: {self._val_labels[key].text()}")
+        lines.append(self.meta_label.text())
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText("\n".join(lines))
+
+
+# ---------------------------------------------------------------------------
 # Card-like frame & Metric KPI widgets
 # ---------------------------------------------------------------------------
 class CardFrame(QFrame):
@@ -1442,15 +1875,27 @@ class CardFrame(QFrame):
 
 
 class MetricCard(QFrame):
-    """Sleek telemetry KPI stat card for top ribbon."""
+    """Compact high-density NOC KPI stat card with left accent bar."""
 
     def __init__(self, title: str, value: str = "—", subtitle: str = "", accent_color: str = "#5e6ad2", parent=None):
         super().__init__(parent)
         self.setObjectName("metricCard")
         self.setFrameShape(QFrame.NoFrame)
         self.accent_color = accent_color
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 5, 12, 5)
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.accent_bar = QFrame()
+        self.accent_bar.setFixedWidth(3)
+        self.accent_bar.setStyleSheet(
+            f"background-color: {accent_color}; border-top-left-radius: 8px; border-bottom-left-radius: 8px;"
+        )
+        outer.addWidget(self.accent_bar)
+
+        layout = QVBoxLayout()
+        layout.setContentsMargins(10, 5, 10, 5)
         layout.setSpacing(1)
 
         header_row = QHBoxLayout()
@@ -1479,6 +1924,7 @@ class MetricCard(QFrame):
 
         layout.addWidget(self.lbl_val)
         layout.addWidget(self.lbl_sub)
+        outer.addLayout(layout, 1)
 
     def set_data(self, value: str, subtitle: str | None = None):
         self.lbl_val.setText(str(value))
@@ -1615,6 +2061,23 @@ class PingMonitorApp(QMainWindow):
         self._dns_error_count = 0
         self._active_sort_col = None
         self._active_sort_order = Qt.AscendingOrder
+        self._compact_rows = True
+        self._config_collapsed = False
+        self._status_filter = "all"
+        self._chart_mode = "all"
+        self._show_p95_line = True
+        self._event_filter = "all"
+        self._event_log: deque[tuple[str, str, str, str]] = deque(maxlen=500)
+        self._events_dirty = False
+        self._dirty_hosts: set[str] = set()
+        self._host_metrics_cache: dict[str, tuple[float | None, float | None]] = {}
+        self._mono_font = QFont("Consolas", 10)
+        self._mono_font.setStyleHint(QFont.Monospace)
+        self._session_start_ts: float | None = None
+        self._session_elapsed_secs: float = 0.0
+        self._last_total_checks: int = 0
+        self._last_rate_ts: float | None = None
+        self._probe_rate_pps: float = 0.0
 
         self.packet_size_bytes = self.PACKET_SIZE_BYTES
         self.ping_interval_seconds = self.PING_INTERVAL_SECONDS
@@ -1622,17 +2085,17 @@ class PingMonitorApp(QMainWindow):
         self.timeout_seconds = self.TIMEOUT_SECONDS
         self.max_concurrent_probes = MAX_CONCURRENT_PROBES
 
-        self.setWindowTitle("Ping Check — Professional Network Monitor")
+        self.setWindowTitle("Ping Check — NOC Telemetry Monitor")
         screen = QApplication.primaryScreen()
         if screen is not None:
             available = screen.availableGeometry()
-            width = min(1260, int(available.width() * 0.92))
-            height = min(880, int(available.height() * 0.9))
+            width = min(1400, int(available.width() * 0.94))
+            height = min(920, int(available.height() * 0.92))
             self.resize(width, height)
             win_w, win_h = width, height
         else:
-            self.resize(1100, 740)
-            win_w, win_h = 1100, 740
+            self.resize(1280, 800)
+            win_w, win_h = 1280, 800
 
         self._is_dark = True
         _ensure_system_fonts()
@@ -1654,22 +2117,20 @@ class PingMonitorApp(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(18, 16, 18, 16)
-        root.setSpacing(12)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(8)
 
-        # Header bar
+        # Compact NOC Header bar
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(12)
+        header.setSpacing(10)
 
-        # Brand Icon Mark
-        self.brand_icon = BrandIconWidget(size=40)
+        self.brand_icon = BrandIconWidget(size=32)
         header.addWidget(self.brand_icon, 0, Qt.AlignVCenter)
 
         title_col = QVBoxLayout()
-        title_col.setSpacing(2)
+        title_col.setSpacing(1)
 
-        # Brand Lockup Row: Name + PRO Badge
         brand_row = QHBoxLayout()
         brand_row.setContentsMargins(0, 0, 0, 0)
         brand_row.setSpacing(8)
@@ -1683,22 +2144,36 @@ class PingMonitorApp(QMainWindow):
         self.version_badge.setObjectName("brandBadge")
         self.version_badge.setTextFormat(Qt.PlainText)
         brand_row.addWidget(self.version_badge)
-        brand_row.addStretch()
 
-        self.subtitle_label = QLabel("Real-time ICMP telemetry engine & latency diagnostic console")
+        self.subtitle_label = QLabel("NOC Telemetry & Latency Command Console")
         self.subtitle_label.setObjectName("brandSubtitle")
         self.subtitle_label.setTextFormat(Qt.PlainText)
+        brand_row.addWidget(self.subtitle_label)
+        brand_row.addStretch()
 
         title_col.addLayout(brand_row)
-        title_col.addWidget(self.subtitle_label)
         header.addLayout(title_col, 1)
 
         right_box = QHBoxLayout()
-        right_box.setSpacing(10)
+        right_box.setSpacing(6)
         right_box.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
+        self.toggle_config_btn = QPushButton("Config ▴")
+        self.toggle_config_btn.setObjectName("headerChipBtn")
+        self.toggle_config_btn.setCursor(Qt.PointingHandCursor)
+        self.toggle_config_btn.setFixedHeight(28)
+        self.toggle_config_btn.setToolTip("Collapse or expand the target & probe configuration bar")
+        self.toggle_config_btn.clicked.connect(self.toggle_config_panel)
+
+        self.density_btn = QPushButton("Compact")
+        self.density_btn.setObjectName("headerChipBtn")
+        self.density_btn.setCursor(Qt.PointingHandCursor)
+        self.density_btn.setFixedHeight(28)
+        self.density_btn.setToolTip("Toggle table row density (Compact 25px / Comfort 32px)")
+        self.density_btn.clicked.connect(self.toggle_density)
+
         self.theme_btn = QPushButton()
-        self.theme_btn.setFixedSize(36, 30)
+        self.theme_btn.setFixedSize(34, 28)
         self.theme_btn.setCursor(Qt.PointingHandCursor)
         self.theme_btn.clicked.connect(self.toggle_theme)
         self.theme_btn.setObjectName("themeToggleBtn")
@@ -1706,33 +2181,42 @@ class PingMonitorApp(QMainWindow):
         self.status_pill = QLabel("IDLE")
         self.status_pill.setObjectName("statusIdle")
         self.status_pill.setTextFormat(Qt.PlainText)
-        self.status_pill.setFixedHeight(30)
+        self.status_pill.setFixedHeight(28)
         self.status_pill.setAlignment(Qt.AlignCenter)
-        self.status_pill.setMinimumWidth(116)
+        self.status_pill.setMinimumWidth(104)
 
+        right_box.addWidget(self.toggle_config_btn)
+        right_box.addWidget(self.density_btn)
         right_box.addWidget(self.theme_btn)
         right_box.addWidget(self.status_pill)
         header.addLayout(right_box)
         root.addLayout(header)
 
-        # Telemetry KPI Ribbon
+        # 6-Card High-Density NOC KPI Ribbon
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(8)
-        self.card_fleet = MetricCard("Monitored Targets", "0 Targets", "Awaiting start", accent_color="#5e6ad2")
-        self.card_reachability = MetricCard("Fleet Reachability", "100%", "0 unreachable", accent_color="#30a46c")
-        self.card_latency = MetricCard("Average RTT", "—", "Min / Max —", accent_color="#57c1ff")
-        self.card_loss = MetricCard("Global ICMP Loss", "0.0%", "0 dropped pkts", accent_color="#ff6161")
-        kpi_row.addWidget(self.card_fleet)
-        kpi_row.addWidget(self.card_reachability)
-        kpi_row.addWidget(self.card_latency)
-        kpi_row.addWidget(self.card_loss)
+        self.card_fleet = MetricCard("Targets", "0 Targets", "Awaiting start", accent_color="#6366f1")
+        self.card_reachability = MetricCard("Reachability", "100%", "0 up · 0 degraded", accent_color="#34d399")
+        self.card_latency = MetricCard("Average RTT", "—", "Min / Max —", accent_color="#38bdf8")
+        self.card_p95_jitter = MetricCard("P95 / Jitter", "—", "Jitter — ms", accent_color="#fbbf24")
+        self.card_loss = MetricCard("ICMP Loss", "0.0%", "0 dropped / 0 sent", accent_color="#fb7185")
+        self.card_session = MetricCard("Session & Rate", "00:00:00", "0.0 probes/s", accent_color="#a78bfa")
+        for card in (
+            self.card_fleet,
+            self.card_reachability,
+            self.card_latency,
+            self.card_p95_jitter,
+            self.card_loss,
+            self.card_session,
+        ):
+            kpi_row.addWidget(card, 1)
         root.addLayout(kpi_row)
 
-        # Target Configuration & Parameter Deck (Streamlined 2-Row Command Bar)
-        config_card = CardFrame()
-        config_layout = QVBoxLayout(config_card)
-        config_layout.setContentsMargins(16, 12, 16, 12)
-        config_layout.setSpacing(8)
+        # Target Configuration & Parameter Deck (Collapsible 2-Row Command Bar)
+        self.config_card = CardFrame()
+        config_layout = QVBoxLayout(self.config_card)
+        config_layout.setContentsMargins(12, 8, 12, 8)
+        config_layout.setSpacing(6)
 
         # Row 1: Target Fleet Input & Primary Start/Stop CTA
         row1 = QHBoxLayout()
@@ -1745,30 +2229,30 @@ class PingMonitorApp(QMainWindow):
 
         self.host_entry = QLineEdit()
         self.host_entry.setText("8.8.8.8, 1.1.1.1, google.com")
-        self.host_entry.setPlaceholderText("Enter target IPs or domains separated by commas (e.g. 8.8.8.8, 1.1.1.1, google.com)")
+        self.host_entry.setPlaceholderText("Enter target IPs, domains, or CIDRs separated by commas (e.g. 8.8.8.8, 1.1.1.1, 10.0.0.0/24)")
         self.host_entry.setClearButtonEnabled(True)
-        self.host_entry.setFixedHeight(34)
+        self.host_entry.setFixedHeight(32)
         row1.addWidget(self.host_entry, 1)
 
         self.import_btn = QPushButton("Import List")
         self.import_btn.clicked.connect(self.import_hosts_from_file)
         self.import_btn.setObjectName("secondaryBtn")
         self.import_btn.setCursor(Qt.PointingHandCursor)
-        self.import_btn.setFixedHeight(34)
+        self.import_btn.setFixedHeight(32)
         row1.addWidget(self.import_btn)
 
         self.save_config_btn = QPushButton("Save Config")
         self.save_config_btn.clicked.connect(self.save_config)
         self.save_config_btn.setObjectName("secondaryBtn")
         self.save_config_btn.setCursor(Qt.PointingHandCursor)
-        self.save_config_btn.setFixedHeight(34)
+        self.save_config_btn.setFixedHeight(32)
         row1.addWidget(self.save_config_btn)
 
         self.start_btn = QPushButton("Start Monitoring")
         self.start_btn.setObjectName("primaryBtn")
         self.start_btn.setCursor(Qt.PointingHandCursor)
-        self.start_btn.setFixedHeight(34)
-        self.start_btn.setMinimumWidth(148)
+        self.start_btn.setFixedHeight(32)
+        self.start_btn.setMinimumWidth(144)
         self.start_btn.setIconSize(QSize(13, 13))
         self.start_btn.clicked.connect(self.toggle_monitoring)
         row1.addWidget(self.start_btn)
@@ -1790,7 +2274,7 @@ class PingMonitorApp(QMainWindow):
         self.packet_spin.setValue(56)
         self.packet_spin.setSuffix(" B")
         self.packet_spin.setMinimumWidth(76)
-        self.packet_spin.setFixedHeight(28)
+        self.packet_spin.setFixedHeight(26)
         self.packet_spin.setToolTip("ICMP payload size in bytes (0 to 65500).")
         pkt_box.addWidget(pkt_lbl)
         pkt_box.addWidget(self.packet_spin)
@@ -1809,7 +2293,7 @@ class PingMonitorApp(QMainWindow):
         self.interval_spin.setValue(1.0)
         self.interval_spin.setSuffix(" s")
         self.interval_spin.setMinimumWidth(72)
-        self.interval_spin.setFixedHeight(28)
+        self.interval_spin.setFixedHeight(26)
         self.interval_spin.setToolTip("Repeat cycle interval per host.")
         int_box.addWidget(int_lbl)
         int_box.addWidget(self.interval_spin)
@@ -1828,7 +2312,7 @@ class PingMonitorApp(QMainWindow):
         self.timeout_spin.setValue(2.0)
         self.timeout_spin.setSuffix(" s")
         self.timeout_spin.setMinimumWidth(72)
-        self.timeout_spin.setFixedHeight(28)
+        self.timeout_spin.setFixedHeight(26)
         self.timeout_spin.setToolTip("Maximum wait time for each ICMP echo reply.")
         to_box.addWidget(to_lbl)
         to_box.addWidget(self.timeout_spin)
@@ -1845,7 +2329,7 @@ class PingMonitorApp(QMainWindow):
         self.history_spin.setValue(60)
         self.history_spin.setSuffix(" pts")
         self.history_spin.setMinimumWidth(78)
-        self.history_spin.setFixedHeight(28)
+        self.history_spin.setFixedHeight(26)
         self.history_spin.setToolTip("Graph telemetry sample window points.")
         win_box.addWidget(win_lbl)
         win_box.addWidget(self.history_spin)
@@ -1862,7 +2346,7 @@ class PingMonitorApp(QMainWindow):
         self.concurrency_spin.setValue(MAX_CONCURRENT_PROBES)
         self.concurrency_spin.setSuffix(" hosts")
         self.concurrency_spin.setMinimumWidth(94)
-        self.concurrency_spin.setFixedHeight(28)
+        self.concurrency_spin.setFixedHeight(26)
         self.concurrency_spin.setToolTip(
             f"Maximum number of simultaneous ICMP/DNS probes (application limit: {MAX_CONCURRENT_PROBES})."
         )
@@ -1872,19 +2356,18 @@ class PingMonitorApp(QMainWindow):
 
         row2.addStretch()
 
-        # Action Buttons aligned compactly (single Export dropdown keeps Row 2 resilient down to 860px)
         self.clear_btn = QPushButton("Clear")
         self.clear_btn.clicked.connect(self.clear_history)
         self.clear_btn.setEnabled(False)
         self.clear_btn.setObjectName("secondaryBtn")
         self.clear_btn.setCursor(Qt.PointingHandCursor)
-        self.clear_btn.setFixedHeight(28)
+        self.clear_btn.setFixedHeight(26)
         row2.addWidget(self.clear_btn)
 
         self.export_btn = QPushButton("Export")
         self.export_btn.setObjectName("exportBtn")
         self.export_btn.setCursor(Qt.PointingHandCursor)
-        self.export_btn.setFixedHeight(28)
+        self.export_btn.setFixedHeight(26)
         self.export_btn.setIconSize(QSize(13, 13))
         self.export_btn.setToolTip("Export telemetry report (CSV, Excel XLSX, or Summary TXT)")
         self.export_menu = QMenu(self)
@@ -1895,7 +2378,6 @@ class PingMonitorApp(QMainWindow):
         self.export_txt_action = self.export_menu.addAction("Export Summary (.txt)")
         self.export_txt_action.triggered.connect(self.export_report_summary)
         self.export_btn.setMenu(self.export_menu)
-        # Preserve action references for backwards compatibility with callers/tests
         self.export_csv_btn = self.export_csv_action
         self.export_xlsx_btn = self.export_xlsx_action
         self.export_txt_btn = self.export_txt_action
@@ -1903,48 +2385,63 @@ class PingMonitorApp(QMainWindow):
         row2.addWidget(self.export_btn)
 
         config_layout.addLayout(row2)
-        root.addWidget(config_card)
+        root.addWidget(self.config_card)
 
         # Main splitter
         self.vertical_splitter = QSplitter(Qt.Vertical)
         self.vertical_splitter.setObjectName("verticalSplitter")
         root.addWidget(self.vertical_splitter, 1)
 
-        # Upper Deck: Live Telemetry Table
+        # Upper Deck: Live Telemetry Table (13 columns + Quick Filter Chips)
         dash_card = CardFrame()
         dash_layout = QVBoxLayout(dash_card)
-        dash_layout.setContentsMargins(14, 12, 14, 12)
-        dash_layout.setSpacing(8)
+        dash_layout.setContentsMargins(12, 8, 12, 8)
+        dash_layout.setSpacing(6)
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
-        top.setSpacing(10)
-        dash_title = QLabel("LIVE TELEMETRY TABLE")
+        top.setSpacing(6)
+        dash_title = QLabel("LIVE TELEMETRY")
         dash_title.setObjectName("strongLabel")
         dash_title.setTextFormat(Qt.PlainText)
         top.addWidget(dash_title)
 
-        dash_hint = QLabel("• Double-click row to inspect")
-        dash_hint.setObjectName("tableHint")
-        dash_hint.setTextFormat(Qt.PlainText)
-        top.addWidget(dash_hint)
+        # Quick Status Filter Chips
+        self._filter_group = QButtonGroup(self)
+        self._filter_group.setExclusive(True)
+        self.filter_all_btn = QPushButton("All (0)")
+        self.filter_online_btn = QPushButton("Online (0)")
+        self.filter_degraded_btn = QPushButton("Degraded (0)")
+        self.filter_down_btn = QPushButton("Down (0)")
+        for mode_key, btn in (
+            ("all", self.filter_all_btn),
+            ("online", self.filter_online_btn),
+            ("degraded", self.filter_degraded_btn),
+            ("down", self.filter_down_btn),
+        ):
+            btn.setObjectName("filterChipBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFixedHeight(26)
+            btn.clicked.connect(lambda checked=False, m=mode_key: self._set_status_filter(m))
+            self._filter_group.addButton(btn)
+            top.addWidget(btn)
+        self.filter_all_btn.setChecked(True)
 
-        # Integrated Filter Input
         self.search_box = QLineEdit()
-        self.search_box.setPlaceholderText("Filter targets...")
+        self.search_box.setPlaceholderText("Filter host or status...")
         self.search_box.setClearButtonEnabled(True)
         self.search_box.textChanged.connect(self.filter_table)
-        self.search_box.setMinimumWidth(180)
-        self.search_box.setMaximumWidth(240)
-        self.search_box.setFixedHeight(28)
+        self.search_box.setMinimumWidth(150)
+        self.search_box.setMaximumWidth(210)
+        self.search_box.setFixedHeight(26)
         self.search_box.setObjectName("searchBox")
         top.addWidget(self.search_box)
 
-        # Isolated DNS Failures Pill Button
         self.dns_issues_btn = QPushButton("0 DNS Issues")
         self.dns_issues_btn.setObjectName("dnsIssuesBtn")
         self.dns_issues_btn.setCursor(Qt.PointingHandCursor)
-        self.dns_issues_btn.setFixedHeight(28)
+        self.dns_issues_btn.setFixedHeight(26)
         self.dns_issues_btn.setToolTip("View hostnames with DNS resolution failures (isolated from telemetry)")
         self.dns_issues_btn.clicked.connect(self.open_dns_issues_dialog)
         top.addWidget(self.dns_issues_btn)
@@ -1959,70 +2456,127 @@ class PingMonitorApp(QMainWindow):
 
         self.table = QTableWidget()
         self.table.setObjectName("liveTelemetryTable")
-        self.table.setColumnCount(6)
+        self.table.setColumnCount(13)
         self.table.setHorizontalHeaderLabels([
-            "Host / IP", "Status", "Seq", "Latency", "Packet Loss", "Failures",
+            "Host / IP", "Status", "Sent/Recv", "Latency", "Loss %",
+            "Fails", "Min", "Avg", "Max", "P95", "Jitter", "Trend", "Last Down",
         ])
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(32)
+        self.table.verticalHeader().setDefaultSectionSize(25)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.setSortingEnabled(False)
         self.table.setShowGrid(True)
-        self.table.setToolTip("Double-click any host to open detailed telemetry inspection (or Ctrl+C / right-click to copy)")
+        self.table.setToolTip("Click row for live Inspector focus • Double-click to pop out details • Ctrl+C or right-click to copy")
         self.table.viewport().setCursor(Qt.PointingHandCursor)
         self.table.doubleClicked.connect(self.on_table_double_click)
         self.table.itemSelectionChanged.connect(lambda: self._on_table_selection_changed(self.table))
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_table_context_menu)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self._sparkline_delegate = SparklineDelegate(self.table)
+        self.table.setItemDelegateForColumn(11, self._sparkline_delegate)
+
         h = self.table.horizontalHeader()
-        h.setFixedHeight(34)
+        h.setFixedHeight(30)
         h.setSectionsClickable(True)
         h.setSortIndicatorShown(False)
         h.sectionClicked.connect(self.on_table_header_clicked)
         h.setSectionResizeMode(QHeaderView.Interactive)
         h.setStretchLastSection(True)
-        for col_idx, width in enumerate((340, 180, 90, 130, 130, 110)):
+        col_widths = (170, 106, 76, 86, 66, 52, 82, 82, 84, 84, 78, 98, 130)
+        right_cols = {2, 3, 4, 5, 6, 7, 8, 9, 10, 12}
+        for col_idx, width in enumerate(col_widths):
             self.table.setColumnWidth(col_idx, width)
             hdr_item = self.table.horizontalHeaderItem(col_idx)
             if hdr_item is not None:
-                hdr_item.setTextAlignment((Qt.AlignRight if col_idx in (2, 3, 4, 5) else Qt.AlignLeft) | Qt.AlignVCenter)
+                align = Qt.AlignCenter if col_idx == 11 else (Qt.AlignRight if col_idx in right_cols else Qt.AlignLeft)
+                hdr_item.setTextAlignment(align | Qt.AlignVCenter)
         dash_layout.addWidget(self.table)
         self.vertical_splitter.addWidget(dash_card)
 
+        # Lower Deck: Left Chart Card + Right 3-Tab Diagnostic Workspace
         self.lower_splitter = QSplitter(Qt.Horizontal)
         self.lower_splitter.setObjectName("lowerSplitter")
 
         chart_card = CardFrame()
         chart_layout = QVBoxLayout(chart_card)
-        chart_layout.setContentsMargins(10, 10, 10, 10)
+        chart_layout.setContentsMargins(10, 8, 10, 8)
+        chart_layout.setSpacing(6)
+
+        chart_bar = QHBoxLayout()
+        chart_bar.setContentsMargins(2, 0, 2, 0)
+        chart_bar.setSpacing(6)
+        chart_lbl = QLabel("TRACE MODE:")
+        chart_lbl.setObjectName("sectionCaption")
+        chart_lbl.setTextFormat(Qt.PlainText)
+        chart_bar.addWidget(chart_lbl)
+
+        self._chart_mode_group = QButtonGroup(self)
+        self._chart_mode_group.setExclusive(True)
+        self.chart_all_btn = QPushButton("All (20)")
+        self.chart_worst_btn = QPushButton("Worst 10")
+        self.chart_sel_btn = QPushButton("Selected")
+        for mode_key, btn in (
+            ("all", self.chart_all_btn),
+            ("worst", self.chart_worst_btn),
+            ("selected", self.chart_sel_btn),
+        ):
+            btn.setObjectName("filterChipBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFixedHeight(24)
+            btn.clicked.connect(lambda checked=False, m=mode_key: self._set_chart_mode(m))
+            self._chart_mode_group.addButton(btn)
+            chart_bar.addWidget(btn)
+        self.chart_all_btn.setChecked(True)
+
+        chart_bar.addStretch()
+
+        self.p95_toggle_btn = QPushButton("P95 Line")
+        self.p95_toggle_btn.setObjectName("filterChipBtn")
+        self.p95_toggle_btn.setCheckable(True)
+        self.p95_toggle_btn.setChecked(True)
+        self.p95_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.p95_toggle_btn.setFixedHeight(24)
+        self.p95_toggle_btn.clicked.connect(self._toggle_p95_line)
+        chart_bar.addWidget(self.p95_toggle_btn)
+
+        chart_layout.addLayout(chart_bar)
+
         self.chart = LatencyChart()
-        chart_layout.addWidget(self.chart)
+        self.chart.host_clicked.connect(self._on_chart_host_clicked)
+        chart_layout.addWidget(self.chart, 1)
         self.lower_splitter.addWidget(chart_card)
 
-        down_card = CardFrame()
-        down_layout = QVBoxLayout(down_card)
-        down_layout.setContentsMargins(14, 12, 14, 12)
+        # Right Diagnostic Workspace (Tabs: No Reply / Inspector / Events)
+        right_card = CardFrame()
+        right_layout = QVBoxLayout(right_card)
+        right_layout.setContentsMargins(8, 8, 8, 8)
+        right_layout.setSpacing(6)
+
+        self.right_tabs = QTabWidget()
+        self.right_tabs.setObjectName("nocTabs")
+
+        # Tab 0: No ICMP Reply
+        down_tab = QWidget()
+        down_layout = QVBoxLayout(down_tab)
+        down_layout.setContentsMargins(4, 6, 4, 4)
         down_layout.setSpacing(6)
-        down_title = QLabel("NO ICMP REPLY (HOST MAY STILL BE UP)")
-        down_title.setObjectName("strongLabel")
-        down_title.setTextFormat(Qt.PlainText)
         self.down_summary_label = QLabel("No targets monitored")
         self.down_summary_label.setObjectName("healthyLabel")
         self.down_summary_label.setTextFormat(Qt.PlainText)
-        down_layout.addWidget(down_title)
         down_layout.addWidget(self.down_summary_label)
 
         self.down_table = QTableWidget()
         self.down_table.setObjectName("noReplyTable")
-        self.down_table.setColumnCount(5)
+        self.down_table.setColumnCount(6)
         self.down_table.setHorizontalHeaderLabels(
-            ["Host", "Status", "Fails", "Loss", "Last Failed"]
+            ["Host", "Status", "Fails", "Loss", "Last Failed", "Detail"]
         )
         self.down_table.verticalHeader().setVisible(False)
-        self.down_table.verticalHeader().setDefaultSectionSize(32)
+        self.down_table.verticalHeader().setDefaultSectionSize(26)
         self.down_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.down_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.down_table.setAlternatingRowColors(True)
@@ -2034,12 +2588,12 @@ class PingMonitorApp(QMainWindow):
         self.down_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.down_table.customContextMenuRequested.connect(self._show_down_table_context_menu)
         dh = self.down_table.horizontalHeader()
-        dh.setFixedHeight(34)
+        dh.setFixedHeight(30)
         dh.setSortIndicatorShown(True)
         dh.setSortIndicator(0, Qt.AscendingOrder)
         dh.setSectionResizeMode(QHeaderView.Interactive)
         dh.setStretchLastSection(True)
-        for col_idx, width in enumerate((118, 108, 56, 62, 106)):
+        for col_idx, width in enumerate((118, 104, 50, 62, 138, 120)):
             self.down_table.setColumnWidth(col_idx, width)
             hdr_item = self.down_table.horizontalHeaderItem(col_idx)
             if hdr_item is not None:
@@ -2047,21 +2601,177 @@ class PingMonitorApp(QMainWindow):
         self.down_table.setShowGrid(True)
         self.down_table.doubleClicked.connect(self.on_down_table_double_click)
         down_layout.addWidget(self.down_table)
+        self.right_tabs.addTab(down_tab, "No Reply (0)")
 
-        self.lower_splitter.addWidget(down_card)
-        self.lower_splitter.setStretchFactor(0, 60)
-        self.lower_splitter.setStretchFactor(1, 40)
-        self.lower_splitter.setSizes([700, 470])
+        # Tab 1: Embedded Host Inspector
+        self.inspector_panel = HostInspectorPanel(dark=self._is_dark, parent=self)
+        self.inspector_panel.popout_requested.connect(self._open_host_detail_dialog)
+        self.right_tabs.addTab(self.inspector_panel, "Inspector")
+
+        # Tab 2: Live Event Stream
+        events_tab = QWidget()
+        events_layout = QVBoxLayout(events_tab)
+        events_layout.setContentsMargins(4, 6, 4, 4)
+        events_layout.setSpacing(6)
+
+        ev_bar = QHBoxLayout()
+        ev_bar.setSpacing(4)
+        self._ev_filter_group = QButtonGroup(self)
+        self._ev_filter_group.setExclusive(True)
+        self.ev_all_btn = QPushButton("All")
+        self.ev_err_btn = QPushButton("Errors")
+        self.ev_warn_btn = QPushButton("Warn")
+        self.ev_ok_btn = QPushButton("OK")
+        for key, btn in (
+            ("all", self.ev_all_btn),
+            ("ERR", self.ev_err_btn),
+            ("WARN", self.ev_warn_btn),
+            ("OK", self.ev_ok_btn),
+        ):
+            btn.setObjectName("filterChipBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFixedHeight(24)
+            btn.clicked.connect(lambda checked=False, k=key: self._set_event_filter(k))
+            self._ev_filter_group.addButton(btn)
+            ev_bar.addWidget(btn)
+        self.ev_all_btn.setChecked(True)
+        ev_bar.addStretch()
+
+        self.ev_clear_btn = QPushButton("Clear")
+        self.ev_clear_btn.setObjectName("miniToolBtn")
+        self.ev_clear_btn.setCursor(Qt.PointingHandCursor)
+        self.ev_clear_btn.setFixedHeight(24)
+        self.ev_clear_btn.clicked.connect(self._clear_events)
+        ev_bar.addWidget(self.ev_clear_btn)
+        events_layout.addLayout(ev_bar)
+
+        self.events_table = QTableWidget()
+        self.events_table.setObjectName("eventsTable")
+        self.events_table.setColumnCount(4)
+        self.events_table.setHorizontalHeaderLabels(["Time", "Lvl", "Host", "Event"])
+        self.events_table.verticalHeader().setVisible(False)
+        self.events_table.verticalHeader().setDefaultSectionSize(24)
+        self.events_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.events_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.events_table.setAlternatingRowColors(True)
+        self.events_table.setShowGrid(True)
+        eh = self.events_table.horizontalHeader()
+        eh.setFixedHeight(28)
+        eh.setSectionResizeMode(QHeaderView.Interactive)
+        eh.setStretchLastSection(True)
+        for c_idx, c_w in enumerate((82, 54, 145, 180)):
+            self.events_table.setColumnWidth(c_idx, c_w)
+        events_layout.addWidget(self.events_table)
+        self.right_tabs.addTab(events_tab, "Events (0)")
+
+        right_layout.addWidget(self.right_tabs)
+        self.lower_splitter.addWidget(right_card)
+
+        self.lower_splitter.setStretchFactor(0, 58)
+        self.lower_splitter.setStretchFactor(1, 42)
+        self.lower_splitter.setSizes([740, 520])
         self.lower_splitter.setChildrenCollapsible(False)
         self.vertical_splitter.addWidget(self.lower_splitter)
-        self.vertical_splitter.setStretchFactor(0, 2)
-        self.vertical_splitter.setStretchFactor(1, 3)
+        self.vertical_splitter.setStretchFactor(0, 5)
+        self.vertical_splitter.setStretchFactor(1, 4)
 
         self.footer_label = QLabel("ICMP Echo Prober • Ready")
         self.footer_label.setAlignment(Qt.AlignCenter)
         self.footer_label.setObjectName("appFooter")
         self.footer_label.setTextFormat(Qt.PlainText)
         root.addWidget(self.footer_label)
+
+    # ------------------------------------------------------------------ View & Mode Toggles
+    def toggle_config_panel(self):
+        self._config_collapsed = not self._config_collapsed
+        self.config_card.setVisible(not self._config_collapsed)
+        self.toggle_config_btn.setText("Config ▾" if self._config_collapsed else "Config ▴")
+
+    def toggle_density(self):
+        self._compact_rows = not self._compact_rows
+        row_h = 25 if self._compact_rows else 32
+        self.table.verticalHeader().setDefaultSectionSize(row_h)
+        for r in range(self.table.rowCount()):
+            self.table.setRowHeight(r, row_h)
+        self.density_btn.setText("Compact" if self._compact_rows else "Comfort")
+
+    def _set_status_filter(self, mode: str):
+        self._status_filter = mode
+        self.filter_table(self.search_box.text())
+
+    def _set_chart_mode(self, mode: str):
+        self._chart_mode = mode
+        labels = {"all": "", "worst": "WORST 10", "selected": "SELECTED HOST"}
+        self.chart.set_mode_label(labels.get(mode, ""))
+        self.refresh_dashboard()
+
+    def _toggle_p95_line(self):
+        self._show_p95_line = self.p95_toggle_btn.isChecked()
+        self.chart.set_show_p95_line(self._show_p95_line)
+
+    def _on_chart_host_clicked(self, host: str):
+        self.chart.set_selected_host(host)
+        data = self.host_data.get(host)
+        if data:
+            self.inspector_panel.set_host(host, data)
+        item = self._host_items.get(host)
+        if item is not None and item.row() >= 0 and not self.table.isRowHidden(item.row()):
+            self.table.blockSignals(True)
+            self.table.selectRow(item.row())
+            self.table.blockSignals(False)
+
+    def _open_host_detail_dialog(self, host: str):
+        data = self.host_data.get(host)
+        if data:
+            dlg = HostDetailDialog(host, data, dark=self._is_dark, parent=self)
+            dlg.exec()
+
+    def _set_event_filter(self, level_filter: str):
+        self._event_filter = level_filter
+        self._rebuild_events_table()
+        self._events_dirty = False
+
+    def _clear_events(self):
+        self._event_log.clear()
+        self._rebuild_events_table()
+        self._events_dirty = False
+
+    def _record_event(self, level: str, host: str, message: str, ts: str | None = None):
+        short_ts = (ts or time.strftime("%H:%M:%S"))[-8:]
+        self._event_log.appendleft((short_ts, level, host, message))
+        self._events_dirty = True
+
+    def _rebuild_events_table(self):
+        self.events_table.setUpdatesEnabled(False)
+        try:
+            self.events_table.setRowCount(0)
+            t = _theme_tokens(self._is_dark)
+            mono = QFont("Consolas", 9)
+            for short_ts, level, host, message in list(self._event_log):
+                if self._event_filter != "all" and level != self._event_filter:
+                    continue
+                row = self.events_table.rowCount()
+                if row >= 300:
+                    break
+                self.events_table.insertRow(row)
+                lvl_color = QColor(
+                    t["status_err"] if level == "ERR" else (
+                        t["status_warn"] if level == "WARN" else (
+                            t["status_ok"] if level == "OK" else t["status_info"]
+                        )
+                    )
+                )
+                for col, txt in enumerate((short_ts, level, host, message)):
+                    it = QTableWidgetItem(txt)
+                    it.setFont(mono)
+                    it.setForeground(lvl_color if col == 1 else QColor(t["text_main"]))
+                    if col == 3:
+                        it.setToolTip(txt)
+                    self.events_table.setItem(row, col, it)
+        finally:
+            self.events_table.setUpdatesEnabled(True)
+        self.right_tabs.setTabText(2, f"Events ({len(self._event_log)})")
 
     # ------------------------------------------------------------------ Theme
     def toggle_theme(self):
@@ -2183,14 +2893,14 @@ class PingMonitorApp(QMainWindow):
         }}
         QLabel#metricValue {{
             color: {t["text_main"]};
-            font-size: 18px;
+            font-size: 16px;
             font-weight: 700;
             font-family: "Consolas", monospace;
             letter-spacing: -0.3px;
         }}
         QLabel#metricSub {{
             color: {t["text_muted"]};
-            font-size: 11px;
+            font-size: 10px;
         }}
         QSplitter::handle {{
             background: {t["border_subtle"]};
@@ -2362,22 +3072,74 @@ class PingMonitorApp(QMainWindow):
             border-color: {t["border_subtle"]};
             background-color: {t["disabled_bg"]};
         }}
-        QPushButton#themeToggleBtn {{
+        QPushButton#themeToggleBtn, QPushButton#headerChipBtn {{
             background-color: {t["bg_elevated"]};
             color: {t["text_main"]};
             border: 1px solid {t["border_subtle"]};
             border-radius: 7px;
-            font-size: 13px;
+            font-size: 12px;
+            font-weight: 600;
+            padding: 3px 10px;
         }}
-        QPushButton#themeToggleBtn:hover {{
+        QPushButton#themeToggleBtn {{
+            font-size: 13px;
+            padding: 2px 6px;
+        }}
+        QPushButton#themeToggleBtn:hover, QPushButton#headerChipBtn:hover {{
             background-color: {t["bg_hover"]};
             border-color: {t["border_highlight"]};
         }}
-        QPushButton#themeToggleBtn:pressed {{
+        QPushButton#themeToggleBtn:pressed, QPushButton#headerChipBtn:pressed {{
             background-color: {t["bg_pressed"]};
         }}
-        QPushButton#themeToggleBtn:focus {{
+        QPushButton#themeToggleBtn:focus, QPushButton#headerChipBtn:focus {{
             border: 2px solid {t["border_focus"]};
+        }}
+        QPushButton#filterChipBtn {{
+            background-color: {t["bg_elevated"]};
+            color: {t["text_muted"]};
+            border: 1px solid {t["border_subtle"]};
+            border-radius: 6px;
+            font-size: 11px;
+            font-weight: 600;
+            padding: 2px 9px;
+        }}
+        QPushButton#filterChipBtn:hover {{
+            background-color: {t["bg_hover"]};
+            color: {t["text_main"]};
+            border-color: {t["border_highlight"]};
+        }}
+        QPushButton#filterChipBtn:checked {{
+            background-color: {"rgba(99, 102, 241, 0.22)" if dark else "#e0e7ff"};
+            color: {"#c7d2fe" if dark else "#3730a3"};
+            border: 1px solid {t["accent"]};
+        }}
+        QTabWidget#nocTabs::pane {{
+            border: 1px solid {t["border_subtle"]};
+            border-radius: 7px;
+            background-color: {t["bg_card"]};
+            top: -1px;
+        }}
+        QTabBar::tab {{
+            background-color: {t["bg_elevated"]};
+            color: {t["text_muted"]};
+            border: 1px solid {t["border_subtle"]};
+            border-bottom: none;
+            border-top-left-radius: 6px;
+            border-top-right-radius: 6px;
+            padding: 5px 12px;
+            margin-right: 3px;
+            font-size: 11px;
+            font-weight: 600;
+        }}
+        QTabBar::tab:selected {{
+            background-color: {t["bg_card"]};
+            color: {t["text_main"]};
+            border-color: {t["border_highlight"]};
+        }}
+        QTabBar::tab:hover:!selected {{
+            background-color: {t["bg_hover"]};
+            color: {t["text_main"]};
         }}
         QMenu {{
             background-color: {t["bg_card"]};
@@ -2413,9 +3175,9 @@ class PingMonitorApp(QMainWindow):
         }}
         QTableWidget::item {{
             color: {t["text_main"]};
-            padding: 6px 10px;
+            padding: 3px 8px;
             font-family: "Consolas", monospace;
-            font-size: 12px;
+            font-size: 11px;
         }}
         QTableWidget::item:hover {{
             background-color: {t["row_hover"]};
@@ -2430,8 +3192,8 @@ class PingMonitorApp(QMainWindow):
             border: none;
             border-bottom: 1px solid {t["border_subtle"]};
             border-right: 1px solid {t["grid"]};
-            padding: 7px 14px 7px 10px;
-            font-size: 11px;
+            padding: 5px 10px 5px 8px;
+            font-size: 10px;
             font-weight: 700;
             letter-spacing: 0.05em;
             text-transform: uppercase;
@@ -2493,6 +3255,12 @@ class PingMonitorApp(QMainWindow):
 
         if hasattr(self, "chart"):
             self.chart.set_dark(dark)
+        if hasattr(self, "_sparkline_delegate"):
+            self._sparkline_delegate.set_dark(dark)
+        if hasattr(self, "inspector_panel"):
+            self.inspector_panel.set_dark(dark)
+        if hasattr(self, "events_table"):
+            self._rebuild_events_table()
 
         if not self.is_monitoring:
             if self._stop_pending:
@@ -2541,8 +3309,38 @@ class PingMonitorApp(QMainWindow):
                                 item.setForeground(QColor(t["text_muted"]))
                             else:
                                 item.setForeground(QColor(t["status_err"]))
+                        elif table is self.table and col in (3, 4, 5, 10):
+                            item.setForeground(self._semantic_cell_color(col, item.data(Qt.UserRole), t))
                         else:
                             item.setForeground(text_color)
+
+    @staticmethod
+    def _semantic_cell_color(col: int, val: object, t: dict[str, str]) -> QColor:
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return QColor(t["text_main"])
+        if not math.isfinite(num):
+            return QColor(t["text_muted"])
+        if col == 3:  # Latency
+            if num >= 250.0:
+                return QColor(t["status_err"])
+            if num >= 100.0:
+                return QColor(t["status_warn"])
+        elif col == 4:  # Loss %
+            if num >= 20.0:
+                return QColor(t["status_err"])
+            if num > 0.0:
+                return QColor(t["status_warn"])
+        elif col == 5:  # Fails
+            if num > 0:
+                return QColor(t["status_err"])
+        elif col == 10:  # Jitter
+            if num >= 50.0:
+                return QColor(t["status_err"])
+            if num >= 20.0:
+                return QColor(t["status_warn"])
+        return QColor(t["text_main"])
 
     def _set_status_idle(self):
         dark = self._is_dark
@@ -2602,14 +3400,24 @@ class PingMonitorApp(QMainWindow):
             other.blockSignals(False)
             row = selected[0].row()
             item = table.item(row, 0)
-            self.chart.set_selected_host(item.text() if item else None)
+            host = item.text() if item else None
+            self.chart.set_selected_host(host)
+            if hasattr(self, "inspector_panel"):
+                self.inspector_panel.set_host(host, self.host_data.get(host) if host else None)
+            if self._chart_mode == "selected":
+                self.refresh_dashboard()
             return
         other_selected = other.selectionModel().selectedRows()
         if other_selected:
             other_item = other.item(other_selected[0].row(), 0)
-            self.chart.set_selected_host(other_item.text() if other_item else None)
+            host = other_item.text() if other_item else None
+            self.chart.set_selected_host(host)
+            if hasattr(self, "inspector_panel"):
+                self.inspector_panel.set_host(host, self.host_data.get(host) if host else None)
         else:
             self.chart.set_selected_host(None)
+            if hasattr(self, "inspector_panel"):
+                self.inspector_panel.set_host(None, None)
 
     # ------------------------------------------------------------------ Helpers
     _is_down_status = staticmethod(is_down_status)
@@ -2803,6 +3611,11 @@ class PingMonitorApp(QMainWindow):
             "history_points": self.history_spin.value(),
             "max_concurrent": self.concurrency_spin.value(),
             "dark_theme": self._is_dark,
+            "compact_rows": self._compact_rows,
+            "config_collapsed": self._config_collapsed,
+            "chart_mode": self._chart_mode,
+            "show_p95_line": self._show_p95_line,
+            "right_tab_index": self.right_tabs.currentIndex() if hasattr(self, "right_tabs") else 0,
             "window_width": self.width(),
             "window_height": self.height(),
             "is_maximized": self.isMaximized(),
@@ -2886,6 +3699,36 @@ class PingMonitorApp(QMainWindow):
                     raise ValueError("The 'is_maximized' setting must be true or false.")
                 is_maximized = config["is_maximized"]
 
+            compact_rows = self._compact_rows
+            if "compact_rows" in config:
+                if not isinstance(config["compact_rows"], bool):
+                    raise ValueError("The 'compact_rows' setting must be true or false.")
+                compact_rows = config["compact_rows"]
+
+            config_collapsed = self._config_collapsed
+            if "config_collapsed" in config:
+                if not isinstance(config["config_collapsed"], bool):
+                    raise ValueError("The 'config_collapsed' setting must be true or false.")
+                config_collapsed = config["config_collapsed"]
+
+            chart_mode = self._chart_mode
+            if "chart_mode" in config:
+                if config["chart_mode"] not in ("all", "worst", "selected"):
+                    raise ValueError("The 'chart_mode' setting must be 'all', 'worst', or 'selected'.")
+                chart_mode = config["chart_mode"]
+
+            show_p95_line = self._show_p95_line
+            if "show_p95_line" in config:
+                if not isinstance(config["show_p95_line"], bool):
+                    raise ValueError("The 'show_p95_line' setting must be true or false.")
+                show_p95_line = config["show_p95_line"]
+
+            right_tab_index = self.right_tabs.currentIndex() if hasattr(self, "right_tabs") else 0
+            if "right_tab_index" in config:
+                if isinstance(config["right_tab_index"], bool) or not isinstance(config["right_tab_index"], int):
+                    raise ValueError("The 'right_tab_index' setting must be an integer.")
+                right_tab_index = max(0, min(2, config["right_tab_index"]))
+
             # Apply only after every field passes validation, so malformed files
             # leave the complete set of defaults intact.
             if hosts is not None:
@@ -2905,6 +3748,21 @@ class PingMonitorApp(QMainWindow):
             self.timeout_seconds = self.timeout_spin.value()
             self.max_concurrent_probes = self.concurrency_spin.value()
             self._start_maximized = is_maximized
+
+            if compact_rows != self._compact_rows:
+                self.toggle_density()
+            if config_collapsed != self._config_collapsed:
+                self.toggle_config_panel()
+            self._show_p95_line = show_p95_line
+            if hasattr(self, "p95_toggle_btn"):
+                self.p95_toggle_btn.setChecked(show_p95_line)
+            self.chart.set_show_p95_line(show_p95_line)
+            self._chart_mode = chart_mode
+            if hasattr(self, "chart_all_btn"):
+                {"all": self.chart_all_btn, "worst": self.chart_worst_btn, "selected": self.chart_sel_btn}[chart_mode].setChecked(True)
+            self.chart.set_mode_label({"all": "", "worst": "WORST 10", "selected": "SELECTED HOST"}[chart_mode])
+            if hasattr(self, "right_tabs"):
+                self.right_tabs.setCurrentIndex(right_tab_index)
 
             if "window_width" in config and "window_height" in config and not is_maximized:
                 try:
@@ -2969,38 +3827,60 @@ class PingMonitorApp(QMainWindow):
         self.host_data.clear()
         self._host_items.clear()
         self._down_host_items.clear()
+        self._dirty_hosts.clear()
+        self._host_metrics_cache.clear()
         self._last_down_signature = None
         self.table.setRowCount(0)
         self.down_table.setRowCount(0)
         self.chart.set_selected_host(None)
         self.chart.set_data({}, self.graph_history_points)
+        if hasattr(self, "inspector_panel"):
+            self.inspector_panel.set_host(None, None)
         self.update_dns_pill(0)
+        self._session_start_ts = time.monotonic()
+        self._session_elapsed_secs = 0.0
+        self._last_total_checks = 0
+        self._last_rate_ts = self._session_start_ts
+        self._probe_rate_pps = 0.0
 
         self._run_id += 1
         t = _theme_tokens(self._is_dark)
         text_color = QColor(t["text_main"])
         queued_color = QColor(t["text_muted"])
-        mono_font = QFont("Consolas", 10)
-        mono_font.setStyleHint(QFont.Monospace)
-        for host in self.hosts:
-            self.host_data[host] = create_host_record(host, self.graph_history_points)
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            values = [host, "Queued", "0", "-", "0%", "0"]
-            sort_vals = {2: 0, 3: float("inf"), 4: 0.0, 5: 0}
-            for col, value in enumerate(values):
-                item = SortableTableWidgetItem(str(value), numeric=col in (2, 3, 4, 5), sort_value=sort_vals.get(col))
-                item.setTextAlignment((Qt.AlignRight if col in (2, 3, 4, 5) else Qt.AlignLeft) | Qt.AlignVCenter)
-                item.setForeground(queued_color if col == 1 else text_color)
-                if col in (2, 3, 4, 5):
-                    item.setFont(mono_font)
-                self.table.setItem(row, col, item)
-                if col == 0:
-                    self._host_items[host] = item
+        mono_font = self._mono_font
+        numeric_cols = {2, 3, 4, 5, 6, 7, 8, 9, 10}
+        right_cols = {2, 3, 4, 5, 6, 7, 8, 9, 10, 12}
+        self.table.setUpdatesEnabled(False)
+        try:
+            for host in self.hosts:
+                self.host_data[host] = create_host_record(host, self.graph_history_points)
+                row = self.table.rowCount()
+                self.table.insertRow(row)
+                values = [host, "Queued", "0/0", "—", "0%", "0", "—", "—", "—", "—", "—", "", "-"]
+                sort_vals = {
+                    2: 0, 3: float("inf"), 4: 0.0, 5: 0,
+                    6: float("inf"), 7: float("inf"), 8: float("inf"), 9: float("inf"), 10: float("inf"),
+                }
+                for col, value in enumerate(values):
+                    item = SortableTableWidgetItem(str(value), numeric=col in numeric_cols, sort_value=sort_vals.get(col))
+                    align = Qt.AlignCenter if col == 11 else (Qt.AlignRight if col in right_cols else Qt.AlignLeft)
+                    item.setTextAlignment(align | Qt.AlignVCenter)
+                    item.setForeground(queued_color if col == 1 else text_color)
+                    if col in numeric_cols or col == 12:
+                        item.setFont(mono_font)
+                    self.table.setItem(row, col, item)
+                    if col == 0:
+                        self._host_items[host] = item
+        finally:
+            self.table.setUpdatesEnabled(True)
 
         self.is_monitoring = True
         self._stop_pending = False
-        if self.search_box.text().strip():
+        self._record_event("INFO", "SYSTEM", f"Started monitoring {len(self.hosts)} target(s) • interval={self.ping_interval_seconds}s")
+        self._rebuild_events_table()
+        self._events_dirty = False
+        self._update_filter_chip_counts()
+        if self.search_box.text().strip() or self._status_filter != "all":
             self.filter_table(self.search_box.text())
         else:
             self.host_count_label.setText(f"0 up / {len(self.host_data)} total")
@@ -3044,13 +3924,18 @@ class PingMonitorApp(QMainWindow):
     def _finalize_stop(self):
         self._stop_pending = False
         self.probe_task = None
+        if self._session_start_ts is not None:
+            self._session_elapsed_secs = max(self._session_elapsed_secs, time.monotonic() - self._session_start_ts)
+            self._session_start_ts = None
         self.set_controls_enabled(True)
         self.start_btn.setEnabled(True)
         self.apply_style()
         self._set_status_idle()
         self._set_export_enabled(bool(self.host_data))
         self.clear_btn.setEnabled(bool(self.host_data))
-        self.update_footer_stats()
+        if self.host_data:
+            self._record_event("INFO", "SYSTEM", "Monitoring session stopped")
+        self.refresh_dashboard()
         if self.host_data and self._confirm(
             "Export Report", "Monitoring stopped. Export performance report summary?"
         ):
@@ -3087,10 +3972,26 @@ class PingMonitorApp(QMainWindow):
         if target not in self.host_data:
             return
         data = self.host_data[target]
+        prev_status = data.get("last_status")
+        prev_latency = data.get("last_latency")
         result, sequence, latency, latency_text = record_probe_result(
             data, result, max_log_entries=self.MAX_LOG_ENTRIES
         )
         status = result.status
+
+        # Record high-signal state transitions into live event stream (rising-edge for spikes)
+        if status == "DNS Error" and prev_status != "DNS Error":
+            self._record_event("WARN", target, result.error or "DNS lookup failed")
+        elif self._is_down_status(status) and not self._is_down_status(prev_status):
+            self._record_event("ERR", target, f"Host down ({status})")
+        elif status == "Connected" and self._is_down_status(prev_status):
+            self._record_event("OK", target, f"Recovered ({latency:.1f} ms)")
+            if latency is not None and latency >= 150.0:
+                self._record_event("WARN", target, f"High latency spike: {latency:.1f} ms")
+        elif status in ("Permission Denied", "Probe Error") and prev_status != status:
+            self._record_event("ERR", target, result.error or status)
+        elif status == "Connected" and latency is not None and latency >= 150.0 and (prev_latency is None or prev_latency < 150.0):
+            self._record_event("WARN", target, f"High latency spike: {latency:.1f} ms")
 
         if update_table:
             if status == "DNS Error":
@@ -3103,6 +4004,7 @@ class PingMonitorApp(QMainWindow):
                     data["had_dns_error"] = False
                     if update_dns_badge:
                         self.update_dns_pill()
+                self._dirty_hosts.add(target)
                 loss_pct = (
                     round(((data["sent"] - data["received"]) / data["sent"]) * 100, 1)
                     if data["sent"] else None
@@ -3110,7 +4012,7 @@ class PingMonitorApp(QMainWindow):
                 row_values = (
                     target,
                     status,
-                    str(sequence),
+                    f"{data['received']}/{data['sent']}",
                     latency_text,
                     f"{loss_pct}%" if loss_pct is not None else "n/a",
                     str(data["consecutive_fails"]),
@@ -3188,7 +4090,7 @@ class PingMonitorApp(QMainWindow):
                 else Qt.AscendingOrder
             )
         else:
-            order = Qt.DescendingOrder if col in (3, 4, 5) else Qt.AscendingOrder
+            order = Qt.DescendingOrder if col in (3, 4, 5, 6, 7, 8, 9, 10) else Qt.AscendingOrder
         self._active_sort_col = col
         self._active_sort_order = order
         header.setSortIndicatorShown(True)
@@ -3201,6 +4103,8 @@ class PingMonitorApp(QMainWindow):
         dark = self._is_dark
         t = _theme_tokens(dark)
         text_color = QColor(t["text_main"])
+        numeric_cols = {2, 3, 4, 5, 6, 7, 8, 9, 10}
+        right_cols = {2, 3, 4, 5, 6, 7, 8, 9, 10, 12}
         if col0_item is None:
             # Re-insert row if host was previously removed (e.g. recovering from a DNS Error)
             row = self.table.rowCount()
@@ -3213,18 +4117,18 @@ class PingMonitorApp(QMainWindow):
         row = col0_item.row()
         if row < 0:
             return
-        mono_font = QFont("Consolas", 10)
-        mono_font.setStyleHint(QFont.Monospace)
+        mono_font = self._mono_font
 
         for col, value in enumerate(values):
             val_str = str(value)
             sv = sort_values.get(col) if sort_values else None
             item = self.table.item(row, col)
             if item is None:
-                item = SortableTableWidgetItem(val_str, numeric=col in (2, 3, 4, 5), sort_value=sv)
-                item.setTextAlignment((Qt.AlignRight if col in (2, 3, 4, 5) else Qt.AlignLeft) | Qt.AlignVCenter)
+                item = SortableTableWidgetItem(val_str, numeric=col in numeric_cols, sort_value=sv)
+                align = Qt.AlignCenter if col == 11 else (Qt.AlignRight if col in right_cols else Qt.AlignLeft)
+                item.setTextAlignment(align | Qt.AlignVCenter)
                 item.setForeground(text_color)
-                if col in (2, 3, 4, 5):
+                if col in numeric_cols or col == 12:
                     item.setFont(mono_font)
                 self.table.setItem(row, col, item)
                 if col == 0:
@@ -3237,6 +4141,9 @@ class PingMonitorApp(QMainWindow):
                         item.setData(Qt.UserRole, sv)
                     if item.text() != val_str:
                         item.setText(val_str)
+
+            if col in (3, 4, 5, 10):
+                item.setForeground(self._semantic_cell_color(col, sv, t))
 
         status = str(values[1])
         status_item = self.table.item(row, 1)
@@ -3251,32 +4158,97 @@ class PingMonitorApp(QMainWindow):
                 status_item.setForeground(QColor(t["status_err"]))
             status_item.setToolTip(self.host_data.get(host, {}).get("last_error") or "")
 
-        active_query = self.search_box.text().strip().lower()
-        if active_query:
-            host_lower = str(values[0]).lower()
-            status_lower = status.lower()
-            matches = (active_query in host_lower) or (active_query in status_lower)
-            self.table.setRowHidden(row, not matches)
+        self._apply_row_visibility(row)
+
+    def _is_host_degraded(self, data: dict, host: str | None = None) -> bool:
+        if data.get("last_status") != "Connected":
+            return False
+        sent = data.get("sent", 0)
+        recv = data.get("received", 0)
+        if sent > 0 and recv < sent:
+            return True
+        last_lat = data.get("last_latency")
+        if last_lat is not None and last_lat >= 150.0:
+            return True
+        if host is not None and host in self._host_metrics_cache:
+            _p95, jit = self._host_metrics_cache[host]
+            if jit is not None and jit >= 30.0:
+                return True
+            if last_lat is not None:
+                return False
+        valid = [float(v) for v in data.get("latencies", []) if v is not None and v >= 0]
+        if valid and (valid[-1] >= 150.0 or calculate_rfc3550_jitter(valid) >= 30.0):
+            return True
+        return False
+
+    def _row_matches_filter(self, row: int, query: str) -> bool:
+        col0 = self.table.item(row, 0)
+        col1 = self.table.item(row, 1)
+        host = col0.text() if col0 else ""
+        status = col1.text() if col1 else ""
+        if query:
+            if (query not in host.lower()) and (query not in status.lower()):
+                return False
+        mode = getattr(self, "_status_filter", "all")
+        if mode == "all":
+            return True
+        data = self.host_data.get(host)
+        if not data:
+            return mode == "all"
+        if mode == "online":
+            return data.get("last_status") == "Connected"
+        if mode == "degraded":
+            return self._is_host_degraded(data, host)
+        if mode == "down":
+            return self._is_down_status(data.get("last_status"))
+        return True
+
+    def _apply_row_visibility(self, row: int):
+        query = self.search_box.text().strip().lower()
+        self.table.setRowHidden(row, not self._row_matches_filter(row, query))
+
+    def _update_filter_chip_counts(self):
+        if not hasattr(self, "filter_all_btn"):
+            return
+        total = 0
+        online = 0
+        degraded = 0
+        down = 0
+        for host, d in self.host_data.items():
+            st = d.get("last_status")
+            if st == "DNS Error":
+                continue
+            total += 1
+            if st == "Connected":
+                online += 1
+                if self._is_host_degraded(d, host):
+                    degraded += 1
+            elif self._is_down_status(st):
+                down += 1
+        self.filter_all_btn.setText(f"All ({total})")
+        self.filter_online_btn.setText(f"Online ({online})")
+        self.filter_degraded_btn.setText(f"Degraded ({degraded})")
+        self.filter_down_btn.setText(f"Down ({down})")
 
     def filter_table(self, text):
         query = text.strip().lower()
         visible_count = 0
         total_rows = self.table.rowCount()
         for row in range(total_rows):
-            col0 = self.table.item(row, 0)
-            col1 = self.table.item(row, 1)
-            host_text = col0.text().lower() if col0 else ""
-            status_text = col1.text().lower() if col1 else ""
-            matches = (not query) or (query in host_text) or (query in status_text)
+            matches = self._row_matches_filter(row, query)
             self.table.setRowHidden(row, not matches)
             if matches:
                 visible_count += 1
 
-        if query:
+        if query or getattr(self, "_status_filter", "all") != "all":
             self.host_count_label.setText(f"Showing {visible_count} of {total_rows} targets")
         else:
+            dns_issue_count = sum(1 for d in self.host_data.values() if d.get("last_status") == "DNS Error")
             up_count = sum(d.get("last_status") == "Connected" for d in self.host_data.values())
-            self.host_count_label.setText(f"{up_count} up / {len(self.host_data)} total")
+            if dns_issue_count > 0:
+                self.host_count_label.setText(f"{up_count} up / {len(self.host_data) - dns_issue_count} monitored")
+            else:
+                self.host_count_label.setText(f"{up_count} up / {len(self.host_data)} total")
 
     def keyPressEvent(self, event):
         if event.matches(QKeySequence.Copy):
@@ -3457,9 +4429,16 @@ class PingMonitorApp(QMainWindow):
         self.host_data.clear()
         self._host_items.clear()
         self._down_host_items.clear()
+        self._dirty_hosts.clear()
+        self._host_metrics_cache.clear()
         self._last_down_signature = None
         self._active_sort_col = None
         self._active_sort_order = Qt.AscendingOrder
+        self._session_start_ts = None
+        self._session_elapsed_secs = 0.0
+        self._last_total_checks = 0
+        self._last_rate_ts = None
+        self._probe_rate_pps = 0.0
         self.table.horizontalHeader().setSortIndicatorShown(False)
         self.table.setRowCount(0)
         self.down_table.setRowCount(0)
@@ -3471,10 +4450,105 @@ class PingMonitorApp(QMainWindow):
         )
         self.chart.set_selected_host(None)
         self.chart.set_data({}, self.graph_history_points)
+        if hasattr(self, "inspector_panel"):
+            self.inspector_panel.set_host(None, None)
+        if hasattr(self, "right_tabs"):
+            self.right_tabs.setTabText(0, "No Reply (0)")
+        self._update_filter_chip_counts()
         self.update_dns_pill(0)
         self._set_export_enabled(False)
         self.clear_btn.setEnabled(False)
         self.update_footer_stats()
+
+    def _sync_extended_table_columns(self):
+        """Sync computed columns (Min, Avg, Max, P95, Jitter, Trend, Last Down) in batches."""
+        if not self.host_data:
+            return
+        targets_to_sync = list(self._dirty_hosts) if self._dirty_hosts else []
+        if not targets_to_sync:
+            # Ensure pre-populated host_data (e.g., unit tests setting host_data directly) still syncs
+            for host, item in self._host_items.items():
+                if item.row() >= 0 and self.table.item(item.row(), 6) is None:
+                    targets_to_sync.append(host)
+        if not targets_to_sync:
+            return
+        self._dirty_hosts.clear()
+
+        t = _theme_tokens(self._is_dark)
+        text_color = QColor(t["text_main"])
+        mono_font = self._mono_font
+
+        self.table.setUpdatesEnabled(False)
+        try:
+            for host in targets_to_sync:
+                data = self.host_data.get(host)
+                col0 = self._host_items.get(host)
+                if not data or col0 is None or col0.row() < 0:
+                    continue
+                row = col0.row()
+                _sent, _recv, _loss, min_lat, max_lat, avg_lat = compute_host_stats(data)
+                valid = [float(v) for v in data.get("latencies", []) if v is not None and v >= 0]
+                if min_lat is not None and valid:
+                    p95_val = calculate_percentile(valid, 95.0)
+                    jit_val = calculate_rfc3550_jitter(valid)
+                    self._host_metrics_cache[host] = (float(p95_val), float(jit_val))
+                    ext_vals = {
+                        6: (f"{min_lat:.1f} ms", float(min_lat)),
+                        7: (f"{avg_lat:.1f} ms", float(avg_lat)),
+                        8: (f"{max_lat:.1f} ms", float(max_lat)),
+                        9: (f"{p95_val:.1f} ms", float(p95_val)),
+                        10: (f"{jit_val:.1f} ms", float(jit_val)),
+                    }
+                elif min_lat is not None:
+                    self._host_metrics_cache[host] = (None, None)
+                    ext_vals = {
+                        6: (f"{min_lat:.1f} ms", float(min_lat)),
+                        7: (f"{avg_lat:.1f} ms", float(avg_lat)),
+                        8: (f"{max_lat:.1f} ms", float(max_lat)),
+                        9: ("—", float("inf")),
+                        10: ("—", float("inf")),
+                    }
+                else:
+                    self._host_metrics_cache[host] = (None, None)
+                    ext_vals = {c: ("—", float("inf")) for c in (6, 7, 8, 9, 10)}
+
+                for col, (txt, sv) in ext_vals.items():
+                    cell = self.table.item(row, col)
+                    if cell is None:
+                        cell = SortableTableWidgetItem(txt, numeric=True, sort_value=sv)
+                        cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                        cell.setFont(mono_font)
+                        self.table.setItem(row, col, cell)
+                    else:
+                        if hasattr(cell, "set_value"):
+                            cell.set_value(txt, sort_value=sv)
+                        else:
+                            cell.setData(Qt.UserRole, sv)
+                            cell.setText(txt)
+                    cell.setForeground(self._semantic_cell_color(col, sv, t) if col == 10 else text_color)
+
+                # Col 11: Sparkline payload
+                spark_item = self.table.item(row, 11)
+                if spark_item is None:
+                    spark_item = SortableTableWidgetItem("")
+                    spark_item.setTextAlignment(Qt.AlignCenter)
+                    self.table.setItem(row, 11, spark_item)
+                spark_item.setData(Qt.UserRole + 1, list(data.get("latencies", [])))
+                spark_item.setData(Qt.UserRole + 2, data.get("last_status") or "")
+
+                # Col 12: Last Down
+                last_down = str(data.get("last_down_time") or "-")
+                down_item = self.table.item(row, 12)
+                if down_item is None:
+                    down_item = SortableTableWidgetItem(last_down)
+                    down_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    down_item.setFont(mono_font)
+                    self.table.setItem(row, 12, down_item)
+                else:
+                    down_item.setText(last_down)
+                down_item.setForeground(QColor(t["status_warn"]) if last_down != "-" else QColor(t["text_muted"]))
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     def refresh_dashboard(self):
         if not self.host_data:
@@ -3491,32 +4565,63 @@ class PingMonitorApp(QMainWindow):
                 if data.get("last_status") == "DNS Error" and (host in self._host_items or self._is_host_in_table(host)):
                     self.remove_host_row(host)
 
+        self._sync_extended_table_columns()
+
         # Periodic controlled table re-sort (at most once per second, never on raw packet updates)
         if self._active_sort_col is not None:
             self.table.sortItems(self._active_sort_col, self._active_sort_order)
 
+        self._update_filter_chip_counts()
         up_count = sum(data.get("last_status") == "Connected" for data in self.host_data.values())
         monitored_count = len(self.host_data) - dns_issue_count
-        if self.search_box.text().strip():
+        if self.search_box.text().strip() or self._status_filter != "all":
             self.filter_table(self.search_box.text())
         elif dns_issue_count > 0:
             self.host_count_label.setText(f"{up_count} up / {monitored_count} monitored")
         else:
             self.host_count_label.setText(f"{up_count} up / {len(self.host_data)} total")
 
-        # Live telemetry chart: include Connected, No ICMP Reply, and Unreachable hosts (exclude DNS/probe setup errors)
-        chart_targets = {}
+        # Live telemetry chart according to selected mode ("all", "worst", "selected")
+        active_candidates: list[tuple[str, dict]] = []
         candidate_count = 0
         for host, data in self.host_data.items():
             if data.get("last_status") == "DNS Error":
                 continue
             candidate_count += 1
-            if (
-                len(chart_targets) < LatencyChart.MAX_HOSTS
-                and data.get("last_status") in ("Connected", "No ICMP Reply", "Unreachable")
-            ):
+            if data.get("last_status") in ("Connected", "No ICMP Reply", "Unreachable"):
+                active_candidates.append((host, data))
+
+        chart_targets: dict[str, dict] = {}
+        if self._chart_mode == "worst":
+            def _worst_score(item: tuple[str, dict]) -> tuple[float, float]:
+                d = item[1]
+                s = d.get("sent", 0)
+                r = d.get("received", 0)
+                loss = ((s - r) / s * 100.0) if s else 0.0
+                avg = (d["latency_sum"] / d["latency_count"]) if d.get("latency_count") else 9999.0
+                return (loss, avg)
+            for host, data in sorted(active_candidates, key=_worst_score, reverse=True)[:10]:
+                chart_targets[host] = data
+        elif self._chart_mode == "selected":
+            sel = self.chart._selected_host
+            if sel and sel in self.host_data and self.host_data[sel].get("last_status") != "DNS Error":
+                chart_targets[sel] = self.host_data[sel]
+            elif active_candidates:
+                chart_targets[active_candidates[0][0]] = active_candidates[0][1]
+        else:
+            for host, data in active_candidates[:LatencyChart.MAX_HOSTS]:
                 chart_targets[host] = data
         self.chart.set_data(chart_targets, self.graph_history_points, total_candidates=candidate_count)
+
+        # Keep embedded inspector live
+        if hasattr(self, "inspector_panel") and self.inspector_panel._host:
+            sel_data = self.host_data.get(self.inspector_panel._host)
+            if sel_data:
+                self.inspector_panel.refresh(sel_data)
+
+        if self._events_dirty and hasattr(self, "events_table"):
+            self._rebuild_events_table()
+            self._events_dirty = False
 
         self.update_dns_pill(dns_issue_count)
         pending_count = sum(
@@ -3528,6 +4633,8 @@ class PingMonitorApp(QMainWindow):
             for host, data in self.host_data.items()
             if self._is_down_status(data.get("last_status"))
         ]
+        if hasattr(self, "right_tabs"):
+            self.right_tabs.setTabText(0, f"No Reply ({len(down_hosts)})")
         probe_issue_signature = tuple(
             (host, data.get("last_status"))
             for host, data in self.host_data.items()
@@ -3540,6 +4647,7 @@ class PingMonitorApp(QMainWindow):
                     data.get("last_status"),
                     data.get("consecutive_fails", 0),
                     data.get("last_down_time", "-"),
+                    data.get("last_error"),
                 )
                 for host, data in down_hosts
             ),
@@ -3591,18 +4699,19 @@ class PingMonitorApp(QMainWindow):
 
                 if down_hosts:
                     text_color = QColor(t["text_main"])
-                    mono_font = QFont("Consolas", 10)
-                    mono_font.setStyleHint(QFont.Monospace)
+                    mono_font = self._mono_font
                     for host, data in down_hosts:
                         sent = data["sent"]
                         received = data["received"]
                         loss = round(((sent - received) / sent) * 100, 1) if sent else None
+                        detail = data.get("last_error") or "ICMP Timeout"
                         values = [
                             host,
                             data.get("last_status", "Down"),
                             data.get("consecutive_fails", 0),
                             f"{loss}%" if loss is not None else "n/a",
                             data.get("last_down_time", "-"),
+                            detail,
                         ]
                         sort_values = {
                             2: float(data.get("consecutive_fails", 0)),
@@ -3646,9 +4755,11 @@ class PingMonitorApp(QMainWindow):
         if not self.host_data:
             self.footer_label.setText("No targets yet • Ready")
             self.card_fleet.set_data("0 Targets", "Awaiting start")
-            self.card_reachability.set_data("100%", "0 unreachable")
+            self.card_reachability.set_data("100%", "0 up · 0 degraded")
             self.card_latency.set_data("—", "Min / Max —")
-            self.card_loss.set_data("0.0%", "0 dropped pkts")
+            self.card_p95_jitter.set_data("—", "Jitter — ms")
+            self.card_loss.set_data("0.0%", "0 dropped / 0 sent")
+            self.card_session.set_data("00:00:00", "0.0 probes/s")
             return
 
         total_hosts = len(self.host_data)
@@ -3656,14 +4767,42 @@ class PingMonitorApp(QMainWindow):
         monitored_hosts = total_hosts - dns_issue_count
         up_count = sum(data.get("last_status") == "Connected" for data in self.host_data.values())
         down_count = sum(self._is_down_status(d.get("last_status")) for d in self.host_data.values())
+        degraded_count = sum(
+            1 for host, d in self.host_data.items()
+            if d.get("last_status") != "DNS Error" and self._is_host_degraded(d, host)
+        )
         reachability_pct = round((up_count / monitored_hosts * 100), 1) if monitored_hosts else 0.0
 
         total_sent = sum(d["sent"] for d in self.host_data.values())
         total_recv = sum(d["received"] for d in self.host_data.values())
+        total_checks = sum(d.get("checks", d["sent"]) for d in self.host_data.values())
         overall_loss = ((total_sent - total_recv) / total_sent * 100) if total_sent else None
 
         latency_sum = sum(d.get("latency_sum", 0.0) for d in self.host_data.values())
         latency_cnt = sum(d.get("latency_count", 0) for d in self.host_data.values())
+        p95_samples: list[float] = []
+        host_jitters: list[float] = []
+        for host, d in self.host_data.items():
+            cached = self._host_metrics_cache.get(host)
+            if cached is not None:
+                p95_c, jit_c = cached
+                if p95_c is not None:
+                    p95_samples.append(p95_c)
+                if jit_c is not None:
+                    host_jitters.append(jit_c)
+            else:
+                last_lat = d.get("last_latency")
+                if last_lat is not None and last_lat >= 0:
+                    p95_samples.append(float(last_lat))
+                else:
+                    lats = d.get("latencies")
+                    if lats:
+                        valid_h = [float(v) for v in lats if v is not None and v >= 0]
+                        if valid_h:
+                            p95_samples.append(valid_h[-1])
+                            if len(valid_h) >= 2:
+                                host_jitters.append(calculate_rfc3550_jitter(valid_h))
+
         if latency_cnt:
             avg_lat_str = f"{latency_sum / latency_cnt:.2f} ms"
             minima = [d["min_latency"] for d in self.host_data.values() if d.get("min_latency") is not None]
@@ -3673,14 +4812,38 @@ class PingMonitorApp(QMainWindow):
             avg_lat_str = "—"
             lat_sub = "Min / Max —"
 
+        if p95_samples:
+            p95_global = calculate_percentile(p95_samples, 95.0)
+            avg_jitter = (sum(host_jitters) / len(host_jitters)) if host_jitters else 0.0
+            self.card_p95_jitter.set_data(f"{p95_global:.1f} ms", f"Avg jitter {avg_jitter:.2f} ms")
+        else:
+            self.card_p95_jitter.set_data("—", "Jitter — ms")
+
         if dns_issue_count > 0:
             self.card_fleet.set_data(f"{monitored_hosts} Monitored", f"{up_count} online / {dns_issue_count} DNS failures")
         else:
             self.card_fleet.set_data(f"{total_hosts} Targets", f"{up_count} online / {down_count} down")
-        self.card_reachability.set_data(f"{reachability_pct}%", f"{up_count} reachable")
+        self.card_reachability.set_data(f"{reachability_pct}%", f"{up_count} up · {degraded_count} degraded")
         self.card_latency.set_data(avg_lat_str, lat_sub)
         loss_str = f"{overall_loss:.1f}%" if overall_loss is not None else "0.0%"
-        self.card_loss.set_data(loss_str, f"{total_sent - total_recv} dropped packets")
+        self.card_loss.set_data(loss_str, f"{total_sent - total_recv} dropped / {total_sent} sent")
+
+        now = time.monotonic()
+        if self.is_monitoring and self._session_start_ts is not None:
+            elapsed = max(0.0, now - self._session_start_ts)
+            self._session_elapsed_secs = elapsed
+        else:
+            elapsed = self._session_elapsed_secs
+        if self._last_rate_ts is not None and (now - self._last_rate_ts) >= 0.4:
+            dt = now - self._last_rate_ts
+            delta_checks = max(0, total_checks - self._last_total_checks)
+            if self.is_monitoring:
+                self._probe_rate_pps = delta_checks / dt
+            self._last_rate_ts = now
+            self._last_total_checks = total_checks
+        hrs, rem = divmod(int(elapsed), 3600)
+        mins, secs = divmod(rem, 60)
+        self.card_session.set_data(f"{hrs:02d}:{mins:02d}:{secs:02d}", f"{self._probe_rate_pps:.1f} probes/s")
 
         no_reply = sum(
             self._is_down_status(d.get("last_status")) for d in self.host_data.values()
@@ -3698,7 +4861,7 @@ class PingMonitorApp(QMainWindow):
         )
         self.footer_label.setText(
             self.footer_label.text()
-            + f"  |  No reply: {no_reply}  |  DNS/probe issues: {probe_issues}  |  {state}"
+            + f"  |  Degraded: {degraded_count}  |  No reply: {no_reply}  |  DNS/probe issues: {probe_issues}  |  {state}"
         )
 
     # ------------------------------------------------------------------ Export
@@ -3827,11 +4990,18 @@ def main():
     app.setApplicationName("Ping Check Enhanced")
     app.setFont(QFont("Segoe UI", 9))
 
+    try:
+        signal.signal(signal.SIGINT, lambda *_args: app.quit())
+    except (ValueError, OSError):
+        pass
+
     window = PingMonitorApp()
     if window._start_maximized:
         window.showMaximized()
     else:
         window.show()
+    window.raise_()
+    window.activateWindow()
     if window.config_warning:
         QTimer.singleShot(
             0,
