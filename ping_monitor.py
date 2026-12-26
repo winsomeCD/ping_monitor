@@ -16,9 +16,12 @@ import tempfile
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Slot, Signal, QSize, QTimer, QPointF, QRectF, QThreadPool
+from PySide6.QtCore import (
+    Qt, Slot, Signal, QSize, QTimer, QPointF, QRectF, QThreadPool,
+    QItemSelection, QItemSelectionModel, QSignalBlocker,
+)
 from PySide6.QtGui import (
-    QBrush, QColor, QFont, QIcon, QPainter, QPen,
+    QBrush, QColor, QFont, QFontMetrics, QIcon, QPainter, QPen,
     QLinearGradient, QPainterPath, QPixmap, QPolygonF, QFontDatabase, QKeySequence,
 )
 from PySide6.QtWidgets import (
@@ -175,26 +178,29 @@ def _make_vector_icon(kind: str, color: str, size: int = 14, disabled_color: str
 
 
 _ARROW_ICON_CACHE: dict[tuple[str, str], str] = {}
+_CHECK_ICON_CACHE: dict[str, str] = {}
 
 
 def _arrow_icon_url(direction: str, color: str) -> str:
     """Return a cached PNG path URI with an anti-aliased triangle arrow for Qt QSS."""
-    key = (direction, color)
+    safe_dir = "up" if direction == "up" else "down"
+    safe_hex = re.sub(r"[^0-9a-fA-F]", "", str(color))[:8] or "ffffff"
+    key = (safe_dir, safe_hex.lower())
     cached = _ARROW_ICON_CACHE.get(key)
     if cached and os.path.exists(cached):
         return cached
     try:
         out_dir = Path(tempfile.gettempdir()) / "ping_monitor_ui_icons"
         out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / f"arrow_{direction}_{color.lstrip('#')}.png"
+        out_path = out_dir / f"arrow_{safe_dir}_{safe_hex.lower()}.png"
         pix = QPixmap(16, 12)
         pix.fill(Qt.transparent)
         painter = QPainter(pix)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(QColor(color)))
+        painter.setBrush(QBrush(QColor(f"#{safe_hex}")))
         tri = QPainterPath()
-        if direction == "up":
+        if safe_dir == "up":
             tri.moveTo(8.0, 2.0)
             tri.lineTo(14.0, 10.0)
             tri.lineTo(2.0, 10.0)
@@ -208,6 +214,37 @@ def _arrow_icon_url(direction: str, color: str) -> str:
         if pix.save(str(out_path), "PNG"):
             url = out_path.as_posix()
             _ARROW_ICON_CACHE[key] = url
+            return url
+    except OSError:
+        pass
+    return ""
+
+
+def _check_icon_url(color: str = "#ffffff") -> str:
+    """Return a cached PNG path URI with an anti-aliased checkmark for table checkboxes."""
+    safe_hex = (re.sub(r"[^0-9a-fA-F]", "", str(color))[:8] or "ffffff").lower()
+    cached = _CHECK_ICON_CACHE.get(safe_hex)
+    if cached and os.path.exists(cached):
+        return cached
+    try:
+        out_dir = Path(tempfile.gettempdir()) / "ping_monitor_ui_icons"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"check_{safe_hex}.png"
+        pix = QPixmap(28, 28)
+        pix.fill(Qt.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(QColor(f"#{safe_hex}"), 3.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen)
+        path = QPainterPath()
+        path.moveTo(6.0, 14.5)
+        path.lineTo(11.8, 20.2)
+        path.lineTo(22.2, 8.2)
+        painter.drawPath(path)
+        painter.end()
+        if pix.save(str(out_path), "PNG"):
+            url = out_path.as_posix()
+            _CHECK_ICON_CACHE[safe_hex] = url
             return url
     except OSError:
         pass
@@ -1017,11 +1054,101 @@ class DNSIssuesDialog(QDialog):
 
 
 # ---------------------------------------------------------------------------
-# Latency Chart
+# Telemetry Trace Ranking & Latency Chart
 # ---------------------------------------------------------------------------
+TRACE_RANK_LIMIT = 15
+
+
+def _extract_host_rtt_metrics(data: dict) -> tuple[bool, float, float, float]:
+    """Return (has_valid_reply, loss_pct, avg_rtt, last_rtt) for ranking telemetry traces."""
+    sent = int(data.get("sent", 0) or 0)
+    recv = int(data.get("received", 0) or 0)
+    lat_cnt = int(data.get("latency_count", 0) or 0)
+    valid_recent = [
+        float(v) for v in data.get("latencies", ())
+        if v is not None and isinstance(v, (int, float)) and math.isfinite(v) and v >= 0
+    ]
+    has_valid = lat_cnt > 0 or bool(valid_recent)
+    if sent > 0:
+        loss_pct = max(0.0, min(100.0, (sent - recv) / sent * 100.0))
+    else:
+        loss_pct = 0.0 if has_valid else 100.0
+
+    if lat_cnt > 0:
+        avg_rtt = float(data.get("latency_sum", 0.0)) / lat_cnt
+    elif valid_recent:
+        avg_rtt = sum(valid_recent) / len(valid_recent)
+    else:
+        avg_rtt = float("inf")
+
+    raw_last = data.get("last_latency")
+    if isinstance(raw_last, (int, float)) and math.isfinite(raw_last) and raw_last >= 0:
+        last_rtt = float(raw_last)
+    elif valid_recent:
+        last_rtt = valid_recent[-1]
+    else:
+        last_rtt = float("inf")
+    return has_valid, loss_pct, avg_rtt, last_rtt
+
+
+def rank_best_hosts(
+    candidates: list[tuple[str, dict]],
+    limit: int = TRACE_RANK_LIMIT,
+) -> list[tuple[str, dict]]:
+    """Return up to `limit` best-performing targets (reachable, lowest loss, lowest RTT)."""
+    cap = max(0, int(limit))
+    if cap == 0 or not candidates:
+        return []
+
+    def _best_key(item: tuple[str, dict]) -> tuple[int, int, float, float, float, str]:
+        host, d = item
+        has_valid, loss_pct, avg_rtt, last_rtt = _extract_host_rtt_metrics(d)
+        no_reply_penalty = 0 if has_valid else 1
+        down_penalty = 0 if d.get("last_status") == "Connected" else 1
+        return (
+            no_reply_penalty,
+            down_penalty,
+            round(loss_pct, 4),
+            round(avg_rtt, 4) if math.isfinite(avg_rtt) else float("inf"),
+            round(last_rtt, 4) if math.isfinite(last_rtt) else float("inf"),
+            str(host).casefold(),
+        )
+
+    return sorted(candidates, key=_best_key)[:cap]
+
+
+def rank_worst_hosts(
+    candidates: list[tuple[str, dict]],
+    limit: int = TRACE_RANK_LIMIT,
+) -> list[tuple[str, dict]]:
+    """Return up to `limit` worst-performing targets (highest loss, down state, highest RTT)."""
+    cap = max(0, int(limit))
+    if cap == 0 or not candidates:
+        return []
+
+    def _worst_key(item: tuple[str, dict]) -> tuple[float, int, int, float, float, str]:
+        host, d = item
+        _has_valid, loss_pct, avg_rtt, last_rtt = _extract_host_rtt_metrics(d)
+        is_down = 1 if d.get("last_status") != "Connected" else 0
+        fails = int(d.get("consecutive_fails", 0) or 0)
+        avg_score = round(avg_rtt, 4) if math.isfinite(avg_rtt) else float("inf")
+        last_score = round(last_rtt, 4) if math.isfinite(last_rtt) else float("inf")
+        return (
+            -round(loss_pct, 4),
+            -is_down,
+            -fails,
+            -avg_score,
+            -last_score,
+            str(host).casefold(),
+        )
+
+    return sorted(candidates, key=_worst_key)[:cap]
+
+
 class LatencyChart(QWidget):
     host_clicked = Signal(str)
-    MAX_HOSTS = 20
+    MAX_HOSTS = TRACE_RANK_LIMIT
+    MAX_SELECTED_HOSTS = 50
     COLORS_DARK = [
         "#6e7bf2",  # 1. Indigo
         "#38bdf8",  # 2. Sky Cyan
@@ -1077,9 +1204,14 @@ class LatencyChart(QWidget):
         self._host_color_map: dict[str, int] = {}
         self._next_color_idx = 0
         self._selected_host: str | None = None
+        self._selected_hosts: list[str] = []
+        self._legend_spotlight_host: str | None = None
         self._hover_pos: QPointF | None = None
         self._show_p95_line: bool = True
-        self._mode_label: str = ""
+        self._chart_mode: str = "best"
+        self._mode_label: str = "BEST 15"
+        self._legend_scroll_offset: int = 0
+        self._legend_rect: QRectF = QRectF()
         self._legend_hit_rects: list[tuple[QRectF, str]] = []
         self.setMouseTracking(True)
         self.setMinimumSize(240, 220)
@@ -1098,11 +1230,7 @@ class LatencyChart(QWidget):
 
     def _line_style_for_host(self, host: str) -> Qt.PenStyle:
         idx = self._color_idx_for_host(host)
-        if idx < 6:
-            return Qt.SolidLine
-        if idx < 13:
-            return Qt.DashLine
-        return Qt.DashDotLine
+        return self.LINE_STYLES[(idx // 5) % len(self.LINE_STYLES)]
 
     def set_dark(self, dark: bool):
         self._dark = dark
@@ -1112,28 +1240,67 @@ class LatencyChart(QWidget):
         self._show_p95_line = bool(enabled)
         self.update()
 
+    def set_mode(self, mode: str, label: str = ""):
+        self._chart_mode = mode
+        self._mode_label = label
+        self._legend_spotlight_host = None
+        self._legend_scroll_offset = 0
+        self.update()
+
     def set_mode_label(self, label: str):
         self._mode_label = label
         self.update()
 
     def set_selected_host(self, host: str | None):
-        if host != self._selected_host:
-            self._selected_host = host
+        self.set_selected_hosts([host] if host else [], primary=host)
+
+    def set_selected_hosts(self, hosts: list[str] | tuple[str, ...], primary: str | None = None):
+        ordered = list(dict.fromkeys(str(h) for h in hosts if h))
+        if primary and primary not in ordered:
+            ordered.append(str(primary))
+        resolved_primary = primary if primary else (ordered[0] if ordered else None)
+        if self._legend_spotlight_host and self._legend_spotlight_host not in ordered:
+            self._legend_spotlight_host = None
+        if ordered != self._selected_hosts or resolved_primary != self._selected_host:
+            self._selected_hosts = ordered
+            self._selected_host = resolved_primary
             self.update()
 
-    def set_data(self, host_data, max_points, total_candidates=None):
+    def toggle_legend_spotlight(self, host: str | None):
+        new_val = None if (host is None or self._legend_spotlight_host == host) else host
+        if new_val != self._legend_spotlight_host:
+            self._legend_spotlight_host = new_val
+            self.update()
+
+    def set_data(self, host_data, max_points, total_candidates=None, max_hosts=None):
         self.max_points = max(1, int(max_points))
+        limit = self.MAX_HOSTS if max_hosts is None else max(1, int(max_hosts))
         if not host_data:
-            self._host_color_map.clear()
-            self._next_color_idx = 0
+            if not self._selected_hosts:
+                self._host_color_map.clear()
+                self._next_color_idx = 0
+            self._legend_scroll_offset = 0
         self.history = {}
         for host, data in host_data.items():
             if data.get("latencies"):
                 self.history[host] = list(data["latencies"])[-self.max_points:]
-                if len(self.history) >= self.MAX_HOSTS:
+                if len(self.history) >= limit:
                     break
         self.total_candidates = total_candidates if total_candidates is not None else len(host_data)
+        if self._legend_scroll_offset >= max(1, len(self.history)):
+            self._legend_scroll_offset = 0
         self.update()
+
+    def wheelEvent(self, event):
+        if self._legend_rect.contains(event.position()) and len(self.history) > 1:
+            delta_y = event.angleDelta().y()
+            if delta_y != 0:
+                step = -1 if delta_y > 0 else 1
+                self._legend_scroll_offset = max(0, min(len(self.history) - 1, self._legend_scroll_offset + step))
+                self.update()
+                event.accept()
+                return
+        super().wheelEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -1183,13 +1350,6 @@ class LatencyChart(QWidget):
         title_font.setStyleHint(QFont.SansSerif)
         title_font.setLetterSpacing(QFont.AbsoluteSpacing, 0.4)
         painter.setFont(title_font)
-        mode_tag = f" • {self._mode_label}" if self._mode_label else ""
-        if self.total_candidates > self.MAX_HOSTS and not self._mode_label:
-            title_txt = f"LATENCY TELEMETRY TRACE (FIRST {self.MAX_HOSTS} OF {self.total_candidates} HOSTS)"
-        else:
-            title_txt = f"LATENCY TELEMETRY TRACE{mode_tag}"
-        painter.drawText(14, 20, title_txt)
-
         n_hosts = len(self.history)
         legend_w = 196 if n_hosts else 0
         left_axis, top_m, bottom_m, right_gap = 56, 32, 28, 10
@@ -1200,29 +1360,67 @@ class LatencyChart(QWidget):
             legend_w,
             max(0, self.height() - top_m - bottom_m),
         )
+        self._legend_rect = legend_rect if n_hosts else QRectF()
+
+        if self._chart_mode == "selected":
+            sel_cnt = len(self._selected_hosts)
+            if sel_cnt == 0:
+                title_txt = "LATENCY TELEMETRY TRACE • SELECTED"
+            elif self.total_candidates > n_hosts and n_hosts >= self.MAX_SELECTED_HOSTS:
+                title_txt = f"LATENCY TELEMETRY TRACE • SELECTED ({n_hosts} OF {self.total_candidates})"
+            else:
+                title_txt = f"LATENCY TELEMETRY TRACE • SELECTED ({sel_cnt})"
+        elif self._chart_mode in ("best", "worst"):
+            tag = self._mode_label or ("BEST 15" if self._chart_mode == "best" else "WORST 15")
+            if self.total_candidates > self.MAX_HOSTS:
+                title_txt = f"LATENCY TELEMETRY TRACE • {tag} (OF {self.total_candidates})"
+            else:
+                title_txt = f"LATENCY TELEMETRY TRACE • {tag}"
+        else:
+            mode_tag = f" • {self._mode_label}" if self._mode_label else ""
+            title_txt = f"LATENCY TELEMETRY TRACE{mode_tag}"
+
+        valid = [v for vals in self.history.values() for v in vals if v is not None and v >= 0]
+        stats_summary_txt = ""
+        if valid and plot.width() >= 20 and plot.height() >= 20:
+            p95_all = calculate_percentile(valid, 95.0)
+            avg_all = sum(valid) / len(valid)
+            min_all = min(valid)
+            stats_summary_txt = f"Min {min_all:.1f}  •  Avg {avg_all:.1f}  •  P95 {p95_all:.1f} ms"
+
+        stats_font = QFont("Consolas", 8)
+        stats_w = QFontMetrics(stats_font).horizontalAdvance(stats_summary_txt) + 18 if stats_summary_txt else 0
+        avail_title_w = max(80, self.width() - 14 - right_gap - stats_w)
+        elided_title = QFontMetrics(title_font).elidedText(title_txt, Qt.ElideRight, avail_title_w)
+        painter.drawText(14, 20, elided_title)
 
         if plot.width() < 20 or plot.height() < 20:
             return
 
         if not self.history:
+            painter.setPen(QPen(plot_border))
+            painter.drawRect(plot)
             painter.setPen(axis_text)
             painter.setFont(QFont("Segoe UI", 10))
-            painter.drawText(plot, Qt.AlignCenter, "Waiting for ICMP telemetry samples...")
+            if self._chart_mode == "selected" and not self._selected_hosts:
+                empty_msg = (
+                    "No hosts selected — click rows or checkboxes in Live Telemetry "
+                    "to compare multiple ping traces"
+                )
+            else:
+                empty_msg = "Waiting for ICMP telemetry samples..."
+            painter.drawText(plot.adjusted(18, 8, -18, -8), Qt.AlignCenter | Qt.TextWordWrap, empty_msg)
             return
 
-        valid = [v for vals in self.history.values() for v in vals if v is not None and v >= 0]
         max_latency = max(10.0, (max(valid) if valid else 10.0) * 1.15)
 
-        if valid:
-            p95_all = calculate_percentile(valid, 95.0)
-            avg_all = sum(valid) / len(valid)
-            min_all = min(valid)
+        if stats_summary_txt:
             painter.setPen(axis_text)
-            painter.setFont(QFont("Consolas", 8))
+            painter.setFont(stats_font)
             painter.drawText(
                 QRectF(left_axis, 6, max(100.0, self.width() - left_axis - right_gap), 18),
                 Qt.AlignRight | Qt.AlignVCenter,
-                f"Min {min_all:.1f}  •  Avg {avg_all:.1f}  •  P95 {p95_all:.1f} ms",
+                stats_summary_txt,
             )
 
         # Draw grid lines and WCAG AA Y-axis labels
@@ -1249,13 +1447,30 @@ class LatencyChart(QWidget):
         painter.setClipRect(plot)
 
         x_slots = max(2, max((len(v) for v in self.history.values()), default=2))
-        has_selection = bool(self._selected_host and self._selected_host in self.history)
+        if self._chart_mode == "selected":
+            if self._legend_spotlight_host and self._legend_spotlight_host in self.history:
+                highlighted_hosts = {self._legend_spotlight_host}
+                dim_unselected = True
+            else:
+                highlighted_hosts = set(self.history.keys())
+                dim_unselected = False
+        else:
+            selected_in_chart = {h for h in self._selected_hosts if h in self.history}
+            if not selected_in_chart and self._selected_host and self._selected_host in self.history:
+                selected_in_chart = {self._selected_host}
+            highlighted_hosts = selected_in_chart
+            dim_unselected = bool(selected_in_chart)
 
         # Optional P95 reference line across the plot area
         if self._show_p95_line and valid:
             p95_source = (
-                [v for v in self.history[self._selected_host] if v is not None and v >= 0]
-                if has_selection
+                [
+                    v
+                    for h in highlighted_hosts
+                    for v in self.history.get(h, ())
+                    if v is not None and v >= 0
+                ]
+                if dim_unselected
                 else valid
             )
             if p95_source:
@@ -1279,23 +1494,35 @@ class LatencyChart(QWidget):
                 painter.setFont(QFont("Consolas", 7, QFont.Bold))
                 painter.drawText(pill_rect, Qt.AlignCenter, f"P95 {p95_ref:.1f}ms")
 
-        # Draw non-selected hosts first, selected host last on top
+        # Draw background series first, highlighted/focused series last on top
         ordered_items = sorted(
             self.history.items(),
-            key=lambda kv: 1 if kv[0] == self._selected_host else 0,
+            key=lambda kv: (
+                1 if kv[0] in highlighted_hosts else 0,
+                1 if kv[0] == self._selected_host else 0,
+            ),
         )
 
         for host, values in ordered_items:
             if not values:
                 continue
-            is_selected = host == self._selected_host
+            is_highlighted = host in highlighted_hosts
+            is_primary_focus = host == self._selected_host
             base_color = QColor(self._color_for_host(host, colors))
-            if has_selection and not is_selected:
+            if dim_unselected and not is_highlighted:
                 base_color.setAlpha(88)
 
             pen = QPen(base_color)
-            pen.setWidthF(2.6 if is_selected else 1.8)
-            pen.setStyle(Qt.SolidLine if is_selected else self._line_style_for_host(host))
+            if self._chart_mode == "selected" and not dim_unselected:
+                pen.setWidthF(2.4 if (is_primary_focus and n_hosts <= 6) else 2.0)
+                pen.setStyle(Qt.SolidLine if n_hosts == 1 else self._line_style_for_host(host))
+            else:
+                pen.setWidthF(2.6 if (dim_unselected and is_highlighted) else 1.8)
+                pen.setStyle(
+                    Qt.SolidLine
+                    if (dim_unselected and is_highlighted and len(highlighted_hosts) == 1)
+                    else self._line_style_for_host(host)
+                )
             pen.setCapStyle(Qt.RoundCap)
             pen.setJoinStyle(Qt.RoundJoin)
 
@@ -1324,8 +1551,13 @@ class LatencyChart(QWidget):
             if current_seg:
                 segments.append(current_seg)
 
-            # Area fill only when <= 4 series OR on the explicitly selected host
-            draw_area = is_selected or (n_hosts <= 4 and not has_selection)
+            # Area fill only when <= 3 active series so overlapping fills stay clean
+            if self._chart_mode == "selected" and not dim_unselected:
+                draw_area = n_hosts <= 3
+            else:
+                draw_area = (dim_unselected and is_highlighted and len(highlighted_hosts) <= 3) or (
+                    n_hosts <= 4 and not dim_unselected
+                )
             if draw_area:
                 for seg in segments:
                     if len(seg) < 2:
@@ -1333,7 +1565,7 @@ class LatencyChart(QWidget):
                     poly_points = [QPointF(seg[0].x(), plot.bottom())] + seg + [QPointF(seg[-1].x(), plot.bottom())]
                     grad = QLinearGradient(0, plot.top(), 0, plot.bottom())
                     fill_top = QColor(base_color)
-                    fill_top.setAlpha(36 if is_selected else (24 if dark else 16))
+                    fill_top.setAlpha(34 if (dim_unselected and is_highlighted) else (24 if dark else 16))
                     grad.setColorAt(0.0, fill_top)
                     fill_bot = QColor(base_color)
                     fill_bot.setAlpha(0)
@@ -1358,7 +1590,7 @@ class LatencyChart(QWidget):
             # Mark dropped samples solely on the bottom drop strip (never pulling the curve to 0ms)
             if drop_xs:
                 tick_color = QColor(drop_color)
-                if has_selection and not is_selected:
+                if dim_unselected and not is_highlighted:
                     tick_color.setAlpha(90)
                 drop_pen = QPen(tick_color)
                 drop_pen.setWidthF(1.6)
@@ -1371,14 +1603,15 @@ class LatencyChart(QWidget):
             # Endpoint live indicator dot
             last_is_up = values[-1] is not None
             if last_is_up and last_valid_pt is not None:
+                emph = (dim_unselected and is_highlighted) or (self._chart_mode == "selected" and is_primary_focus)
                 painter.setBrush(QBrush(base_color))
                 painter.setPen(Qt.NoPen)
-                painter.drawEllipse(last_valid_pt, 3.0 if is_selected else 2.5, 3.0 if is_selected else 2.5)
+                painter.drawEllipse(last_valid_pt, 3.0 if emph else 2.5, 3.0 if emph else 2.5)
                 halo_pen = QPen(base_color)
                 halo_pen.setWidthF(1.0)
                 painter.setPen(halo_pen)
                 painter.setBrush(Qt.NoBrush)
-                painter.drawEllipse(last_valid_pt, 5.0 if is_selected else 4.2, 5.0 if is_selected else 4.2)
+                painter.drawEllipse(last_valid_pt, 5.0 if emph else 4.2, 5.0 if emph else 4.2)
 
         # Read-only interactive hover crosshair + tooltip readout
         if self._hover_pos is not None and QRectF(plot).contains(self._hover_pos) and x_slots >= 2:
@@ -1389,6 +1622,8 @@ class LatencyChart(QWidget):
             painter.setPen(cross_pen)
             painter.drawLine(QPointF(snap_x, plot.top()), QPointF(snap_x, plot.bottom()))
 
+            line_h = 15.0
+            max_tip_rows = max(4, min(15, int((plot.height() - 34.0) // line_h)))
             hover_rows: list[tuple[str, QColor, str]] = []
             for host, values in ordered_items[::-1]:
                 offset_slot = x_slots - len(values)
@@ -1398,16 +1633,15 @@ class LatencyChart(QWidget):
                     val_txt = f"{v:.1f} ms" if v is not None else "DROP"
                     c = self._color_for_host(host, colors) if v is not None else drop_color
                     hover_rows.append((host, c, val_txt))
-                if len(hover_rows) >= 6:
+                if len(hover_rows) >= max_tip_rows:
                     break
 
             if hover_rows:
-                box_w = min(196.0, max(120.0, plot.width() - 16.0))
-                line_h = 16.0
+                box_w = min(200.0, max(120.0, plot.width() - 16.0))
                 box_h = 22.0 + len(hover_rows) * line_h
                 bx = snap_x + 10.0 if (snap_x + 10.0 + box_w) <= plot.right() else snap_x - box_w - 10.0
                 bx = max(plot.left() + 4.0, min(bx, plot.right() - box_w - 4.0))
-                by = plot.top() + 8.0
+                by = max(plot.top() + 4.0, min(plot.top() + 8.0, plot.bottom() - box_h - 4.0))
                 tip_rect = QRectF(bx, by, box_w, box_h)
                 tip_bg = QColor(t["bg_card"])
                 tip_bg.setAlpha(240)
@@ -1430,27 +1664,55 @@ class LatencyChart(QWidget):
 
         painter.restore()
 
-        # Legend Box (196px wide so full IPv4 addresses fit cleanly + latest value readout)
+        # Legend Box (196px wide; fits all 15 traces cleanly, scrollable when >15 selected)
         painter.fillRect(legend_rect, legend_bg)
         painter.setPen(QPen(plot_border))
         painter.drawRoundedRect(legend_rect, 8, 8)
 
-        row_h = 21
-        max_rows = max(1, int(legend_rect.height() // row_h) - 1)
         items = list(self.history.items())
-        shown = items[:max_rows]
-        hidden = len(items) - len(shown)
+        avail_leg_h = max(20.0, legend_rect.height() - 8.0)
+        target_rows = max(1, min(15, len(items)))
+        ideal_h = int(avail_leg_h // target_rows)
+        row_h = max(15, min(20, ideal_h)) if avail_leg_h < 300.0 else 20
+        capacity = max(1, int(avail_leg_h // row_h))
+        extra_capped = max(0, self.total_candidates - len(items)) if self._chart_mode == "selected" else 0
+        needs_footer = (len(items) > capacity) or (extra_capped > 0)
 
-        legend_font = QFont("Segoe UI", 9)
+        if not needs_footer:
+            self._legend_scroll_offset = 0
+            shown = items
+            footer_txt = ""
+        else:
+            visible_slots = max(1, capacity - 1)
+            max_offset = max(0, len(items) - visible_slots)
+            self._legend_scroll_offset = max(0, min(self._legend_scroll_offset, max_offset))
+            shown = items[self._legend_scroll_offset : self._legend_scroll_offset + visible_slots]
+            hidden_total = (len(items) - len(shown)) + extra_capped
+            if len(items) > visible_slots:
+                end_idx = self._legend_scroll_offset + len(shown)
+                footer_txt = f"{self._legend_scroll_offset + 1}–{end_idx} of {len(items) + extra_capped} (scroll)"
+            else:
+                footer_txt = f"+{hidden_total} more..."
+
+        compact_leg = row_h < 18
+        legend_font = QFont("Segoe UI", 8 if compact_leg else 9)
         val_font = QFont("Consolas", 8)
         val_font.setStyleHint(QFont.Monospace)
+        top_pad = 10 if compact_leg else 12
         for idx, (host, values) in enumerate(shown):
-            ly = legend_rect.top() + 12 + idx * row_h
-            hit_rect = QRectF(legend_rect.left() + 2, ly - 10, legend_w - 4, row_h)
+            ly = legend_rect.top() + top_pad + idx * row_h
+            hit_rect = QRectF(legend_rect.left() + 2, ly - row_h * 0.48, legend_w - 4, row_h)
             self._legend_hit_rects.append((hit_rect, host))
             color = self._color_for_host(host, colors)
-            is_sel = host == self._selected_host
-            if is_sel:
+            if self._chart_mode == "selected":
+                is_leg_sel = (
+                    host == self._legend_spotlight_host
+                    if self._legend_spotlight_host
+                    else (host == self._selected_host and len(items) > 1)
+                )
+            else:
+                is_leg_sel = host in highlighted_hosts
+            if is_leg_sel:
                 sel_bg = QColor("#252d43") if dark else QColor("#dfe3fb")
                 painter.setPen(QPen(QColor(t["accent"]), 1.0))
                 painter.setBrush(QBrush(sel_bg))
@@ -1464,7 +1726,8 @@ class LatencyChart(QWidget):
             latest_txt = f"{latest_val:.1f}ms" if latest_val is not None else "DROP"
 
             painter.setFont(legend_font)
-            painter.setPen(legend_color if (is_sel or not has_selection) else axis_text)
+            text_active = (host in highlighted_hosts) or not dim_unselected
+            painter.setPen(legend_color if text_active else axis_text)
             painter.drawText(
                 QRectF(lx + 17, ly - 8, legend_w - 82, 16),
                 Qt.AlignLeft | Qt.AlignVCenter,
@@ -1478,16 +1741,14 @@ class LatencyChart(QWidget):
                 latest_txt,
             )
 
-        extra_omitted = max(0, self.total_candidates - len(items))
-        total_omitted = hidden + extra_omitted
-        if total_omitted > 0:
+        if footer_txt:
             ly = legend_rect.top() + 12 + len(shown) * row_h
-            painter.setFont(legend_font)
+            painter.setFont(QFont("Segoe UI", 8))
             painter.setPen(axis_text)
             painter.drawText(
                 QRectF(legend_rect.left() + 8, ly - 8, legend_w - 16, 16),
                 Qt.AlignLeft | Qt.AlignVCenter,
-                f"+{total_omitted} more...",
+                footer_txt,
             )
 
         painter.setPen(axis_text)
@@ -2064,7 +2325,9 @@ class PingMonitorApp(QMainWindow):
         self._compact_rows = True
         self._config_collapsed = False
         self._status_filter = "all"
-        self._chart_mode = "all"
+        self._chart_mode = "best"
+        self._pinned_hosts: dict[str, None] = {}
+        self._updating_table_items = False
         self._show_p95_line = True
         self._event_filter = "all"
         self._event_log: deque[tuple[str, str, str, str]] = deque(maxlen=500)
@@ -2465,12 +2728,17 @@ class PingMonitorApp(QMainWindow):
         self.table.verticalHeader().setDefaultSectionSize(25)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setAlternatingRowColors(True)
         self.table.setSortingEnabled(False)
         self.table.setShowGrid(True)
-        self.table.setToolTip("Click row for live Inspector focus • Double-click to pop out details • Ctrl+C or right-click to copy")
+        self.table.setToolTip(
+            "Check boxes or Ctrl/Shift-click rows to compare multiple traces in Selected mode "
+            "(in Selected mode, click rows directly to toggle) • Double-click to inspect details"
+        )
         self.table.viewport().setCursor(Qt.PointingHandCursor)
         self.table.doubleClicked.connect(self.on_table_double_click)
+        self.table.itemChanged.connect(self._on_table_item_changed)
         self.table.itemSelectionChanged.connect(lambda: self._on_table_selection_changed(self.table))
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_table_context_menu)
@@ -2485,7 +2753,7 @@ class PingMonitorApp(QMainWindow):
         h.sectionClicked.connect(self.on_table_header_clicked)
         h.setSectionResizeMode(QHeaderView.Interactive)
         h.setStretchLastSection(True)
-        col_widths = (170, 106, 76, 86, 66, 52, 82, 82, 84, 84, 78, 98, 130)
+        col_widths = (190, 106, 76, 86, 66, 52, 82, 82, 84, 84, 78, 98, 130)
         right_cols = {2, 3, 4, 5, 6, 7, 8, 9, 10, 12}
         for col_idx, width in enumerate(col_widths):
             self.table.setColumnWidth(col_idx, width)
@@ -2515,11 +2783,18 @@ class PingMonitorApp(QMainWindow):
 
         self._chart_mode_group = QButtonGroup(self)
         self._chart_mode_group.setExclusive(True)
-        self.chart_all_btn = QPushButton("All (20)")
-        self.chart_worst_btn = QPushButton("Worst 10")
+        self.chart_best_btn = QPushButton("Best 15")
+        self.chart_all_btn = self.chart_best_btn  # Backwards-compatible attribute alias
+        self.chart_worst_btn = QPushButton("Worst 15")
         self.chart_sel_btn = QPushButton("Selected")
+        self.chart_best_btn.setToolTip("Show the 15 best-performing targets (lowest packet loss and RTT)")
+        self.chart_best_btn.setAccessibleName("Trace mode Best 15")
+        self.chart_worst_btn.setToolTip("Show the 15 worst-performing targets (highest packet loss and RTT)")
+        self.chart_worst_btn.setAccessibleName("Trace mode Worst 15")
+        self.chart_sel_btn.setToolTip("Compare all hosts checked or selected in Live Telemetry")
+        self.chart_sel_btn.setAccessibleName("Trace mode Selected hosts")
         for mode_key, btn in (
-            ("all", self.chart_all_btn),
+            ("best", self.chart_best_btn),
             ("worst", self.chart_worst_btn),
             ("selected", self.chart_sel_btn),
         ):
@@ -2530,7 +2805,17 @@ class PingMonitorApp(QMainWindow):
             btn.clicked.connect(lambda checked=False, m=mode_key: self._set_chart_mode(m))
             self._chart_mode_group.addButton(btn)
             chart_bar.addWidget(btn)
-        self.chart_all_btn.setChecked(True)
+        self.chart_best_btn.setChecked(True)
+
+        self.chart_clear_sel_btn = QPushButton("Clear")
+        self.chart_clear_sel_btn.setObjectName("miniToolBtn")
+        self.chart_clear_sel_btn.setCursor(Qt.PointingHandCursor)
+        self.chart_clear_sel_btn.setFixedHeight(24)
+        self.chart_clear_sel_btn.setToolTip("Clear all selected / checked hosts from trace comparison")
+        self.chart_clear_sel_btn.setAccessibleName("Clear selected hosts")
+        self.chart_clear_sel_btn.clicked.connect(self.clear_trace_selection)
+        self.chart_clear_sel_btn.setVisible(False)
+        chart_bar.addWidget(self.chart_clear_sel_btn)
 
         chart_bar.addStretch()
 
@@ -2546,6 +2831,7 @@ class PingMonitorApp(QMainWindow):
         chart_layout.addLayout(chart_bar)
 
         self.chart = LatencyChart()
+        self.chart.set_mode("best", "BEST 15")
         self.chart.host_clicked.connect(self._on_chart_host_clicked)
         chart_layout.addWidget(self.chart, 1)
         self.lower_splitter.addWidget(chart_card)
@@ -2579,11 +2865,13 @@ class PingMonitorApp(QMainWindow):
         self.down_table.verticalHeader().setDefaultSectionSize(26)
         self.down_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.down_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.down_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.down_table.setAlternatingRowColors(True)
         self.down_table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.down_table.setSortingEnabled(True)
-        self.down_table.setToolTip("Double-click any host to open detailed telemetry inspection (or Ctrl+C / right-click to copy)")
+        self.down_table.setToolTip("Check boxes or select rows to include in Selected trace • Double-click to inspect details")
         self.down_table.viewport().setCursor(Qt.PointingHandCursor)
+        self.down_table.itemChanged.connect(self._on_down_table_item_changed)
         self.down_table.itemSelectionChanged.connect(lambda: self._on_table_selection_changed(self.down_table))
         self.down_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.down_table.customContextMenuRequested.connect(self._show_down_table_context_menu)
@@ -2593,7 +2881,7 @@ class PingMonitorApp(QMainWindow):
         dh.setSortIndicator(0, Qt.AscendingOrder)
         dh.setSectionResizeMode(QHeaderView.Interactive)
         dh.setStretchLastSection(True)
-        for col_idx, width in enumerate((118, 104, 50, 62, 138, 120)):
+        for col_idx, width in enumerate((136, 104, 50, 62, 138, 120)):
             self.down_table.setColumnWidth(col_idx, width)
             hdr_item = self.down_table.horizontalHeaderItem(col_idx)
             if hdr_item is not None:
@@ -2700,10 +2988,40 @@ class PingMonitorApp(QMainWindow):
         self._status_filter = mode
         self.filter_table(self.search_box.text())
 
+    @staticmethod
+    def _mode_label_for(mode: str, selected_count: int = 0) -> str:
+        if mode == "worst":
+            return "WORST 15"
+        if mode == "selected":
+            return f"SELECTED ({selected_count})" if selected_count > 0 else "SELECTED"
+        return "BEST 15"
+
+    def _apply_table_selection_mode_for_chart(self):
+        sel_mode = (
+            QAbstractItemView.MultiSelection
+            if self._chart_mode == "selected"
+            else QAbstractItemView.ExtendedSelection
+        )
+        self.table.setSelectionMode(sel_mode)
+        self.down_table.setSelectionMode(sel_mode)
+
     def _set_chart_mode(self, mode: str):
-        self._chart_mode = mode
-        labels = {"all": "", "worst": "WORST 10", "selected": "SELECTED HOST"}
-        self.chart.set_mode_label(labels.get(mode, ""))
+        norm_mode = "best" if mode == "all" else mode
+        if norm_mode == "selected":
+            # Promote any currently highlighted row(s) into pinned selection so switching
+            # to Selected mode preserves them and enables effortless multi-click additions.
+            current_eff = self._get_effective_selected_hosts()
+            for h in current_eff:
+                self._pinned_hosts[h] = None
+        self._chart_mode = norm_mode
+        self._apply_table_selection_mode_for_chart()
+        if norm_mode == "selected":
+            self._sync_checkboxes_from_pinned()
+            self._sync_row_selection_from_pinned(self.table)
+            self._sync_row_selection_from_pinned(self.down_table)
+        eff = self._get_effective_selected_hosts()
+        self.chart.set_mode(norm_mode, self._mode_label_for(norm_mode, len(eff)))
+        self._update_selection_state_and_ui(refresh_chart=False)
         self.refresh_dashboard()
 
     def _toggle_p95_line(self):
@@ -2711,15 +3029,31 @@ class PingMonitorApp(QMainWindow):
         self.chart.set_show_p95_line(self._show_p95_line)
 
     def _on_chart_host_clicked(self, host: str):
-        self.chart.set_selected_host(host)
         data = self.host_data.get(host)
         if data:
             self.inspector_panel.set_host(host, data)
-        item = self._host_items.get(host)
-        if item is not None and item.row() >= 0 and not self.table.isRowHidden(item.row()):
-            self.table.blockSignals(True)
-            self.table.selectRow(item.row())
-            self.table.blockSignals(False)
+        if self._chart_mode == "selected":
+            self.chart.toggle_legend_spotlight(host)
+            eff = self._get_effective_selected_hosts()
+            self.chart.set_selected_hosts(eff, primary=host if host in eff else None)
+            item = self._host_items.get(host)
+            if item is not None and item.row() >= 0 and not self.table.isRowHidden(item.row()):
+                self.table.scrollToItem(item)
+            return
+
+        eff = self._get_effective_selected_hosts()
+        if len(eff) > 1 or self._pinned_hosts:
+            self.chart.set_selected_hosts(eff if host in eff else [host, *eff], primary=host)
+            item = self._host_items.get(host)
+            if item is not None and item.row() >= 0 and not self.table.isRowHidden(item.row()):
+                self.table.scrollToItem(item)
+        else:
+            self.chart.set_selected_host(host)
+            item = self._host_items.get(host)
+            if item is not None and item.row() >= 0 and not self.table.isRowHidden(item.row()):
+                with QSignalBlocker(self.table), QSignalBlocker(self.table.selectionModel()):
+                    self.table.selectRow(item.row())
+                self.table.scrollToItem(item)
 
     def _open_host_detail_dialog(self, host: str):
         data = self.host_data.get(host)
@@ -2821,6 +3155,7 @@ class PingMonitorApp(QMainWindow):
         dn_norm = _arrow_icon_url("down", t["text_muted"])
         dn_hov = _arrow_icon_url("down", t["text_main"])
         dn_dis = _arrow_icon_url("down", t["disabled_fg"])
+        check_url = _check_icon_url("#ffffff")
         menu_norm = dn_hov
         menu_dis = dn_dis
 
@@ -3114,6 +3449,29 @@ class PingMonitorApp(QMainWindow):
             color: {"#c7d2fe" if dark else "#3730a3"};
             border: 1px solid {t["accent"]};
         }}
+        QPushButton#filterChipBtn:focus {{
+            border: 2px solid {t["border_focus"]};
+        }}
+        QPushButton#miniToolBtn {{
+            background-color: {t["bg_elevated"]};
+            color: {t["text_muted"]};
+            border: 1px solid {t["border_subtle"]};
+            border-radius: 6px;
+            font-size: 11px;
+            font-weight: 600;
+            padding: 2px 8px;
+        }}
+        QPushButton#miniToolBtn:hover {{
+            background-color: {t["bg_hover"]};
+            color: {t["text_main"]};
+            border-color: {t["border_highlight"]};
+        }}
+        QPushButton#miniToolBtn:pressed {{
+            background-color: {t["bg_pressed"]};
+        }}
+        QPushButton#miniToolBtn:focus {{
+            border: 2px solid {t["border_focus"]};
+        }}
         QTabWidget#nocTabs::pane {{
             border: 1px solid {t["border_subtle"]};
             border-radius: 7px;
@@ -3185,6 +3543,21 @@ class PingMonitorApp(QMainWindow):
         QTableWidget::item:selected {{
             background-color: {t["row_selected"]};
             color: {t["text_main"]};
+        }}
+        QTableWidget::indicator {{
+            width: 14px;
+            height: 14px;
+            border-radius: 4px;
+            border: 1.5px solid {t["text_caption"]};
+            background-color: {t["bg_input"]};
+        }}
+        QTableWidget::indicator:hover {{
+            border-color: {t["accent"]};
+        }}
+        QTableWidget::indicator:checked {{
+            background-color: {t["accent"]};
+            border: 1.5px solid {t["accent"]};
+            image: url("{check_url}");
         }}
         QHeaderView::section {{
             background-color: {t["header_bg"]};
@@ -3389,35 +3762,236 @@ class PingMonitorApp(QMainWindow):
             if act is not None:
                 act.setEnabled(enabled)
 
-    def _on_table_selection_changed(self, table: QTableWidget):
+    def _get_table_selected_hosts(self, table: QTableWidget) -> list[str]:
+        sel_model = table.selectionModel()
+        if sel_model is None:
+            return []
+        rows = sorted(idx.row() for idx in sel_model.selectedRows())
+        hosts: list[str] = []
+        for r in rows:
+            item = table.item(r, 0)
+            if item is not None:
+                h = item.text().strip()
+                if h and (not self.host_data or self.host_data.get(h, {}).get("last_status") != "DNS Error"):
+                    hosts.append(h)
+        return hosts
+
+    def _get_effective_selected_hosts(self) -> list[str]:
+        valid_pinned = [
+            h for h in self._pinned_hosts
+            if not self.host_data or (h in self.host_data and self.host_data[h].get("last_status") != "DNS Error")
+        ]
+        table_sel = self._get_table_selected_hosts(self.table)
+        down_sel = self._get_table_selected_hosts(self.down_table)
+        if valid_pinned:
+            combined = list(valid_pinned)
+            # If user also multi-selected rows via Ctrl/Shift in Best/Worst mode, include them
+            extra_rows = table_sel if len(table_sel) > 1 else []
+            extra_down = down_sel if len(down_sel) > 1 else []
+            for h in (*extra_rows, *extra_down):
+                if h not in combined:
+                    combined.append(h)
+            return combined
+        combined_rows: list[str] = []
+        for h in (*table_sel, *down_sel):
+            if h not in combined_rows:
+                combined_rows.append(h)
+        return combined_rows
+
+    def _sync_checkboxes_from_pinned(self):
+        prev_guard = self._updating_table_items
+        self._updating_table_items = True
+        try:
+            for tbl, item_map in ((self.table, self._host_items), (self.down_table, self._down_host_items)):
+                with QSignalBlocker(tbl):
+                    for host, col0 in item_map.items():
+                        if col0 is None or col0.row() < 0:
+                            continue
+                        if not (col0.flags() & Qt.ItemIsUserCheckable):
+                            col0.setFlags(col0.flags() | Qt.ItemIsUserCheckable)
+                        target_state = Qt.Checked if host in self._pinned_hosts else Qt.Unchecked
+                        if col0.checkState() != target_state:
+                            col0.setCheckState(target_state)
+        finally:
+            self._updating_table_items = prev_guard
+
+    def _sync_row_selection_from_pinned(self, table: QTableWidget):
+        sel_model = table.selectionModel()
+        if sel_model is None:
+            return
+        model = table.model()
+        col_end = max(0, table.columnCount() - 1)
+        selection = QItemSelection()
+        for r in range(table.rowCount()):
+            it = table.item(r, 0)
+            if it is not None and it.text() in self._pinned_hosts:
+                selection.select(model.index(r, 0), model.index(r, col_end))
+        with QSignalBlocker(table), QSignalBlocker(sel_model):
+            sel_model.select(selection, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+
+    def _update_selection_state_and_ui(self, primary_host: str | None = None, refresh_chart: bool = False):
         if not hasattr(self, "chart"):
             return
-        other = self.down_table if table is self.table else self.table
-        selected = table.selectionModel().selectedRows()
-        if selected:
-            other.blockSignals(True)
-            other.clearSelection()
-            other.blockSignals(False)
-            row = selected[0].row()
-            item = table.item(row, 0)
-            host = item.text() if item else None
-            self.chart.set_selected_host(host)
-            if hasattr(self, "inspector_panel"):
-                self.inspector_panel.set_host(host, self.host_data.get(host) if host else None)
-            if self._chart_mode == "selected":
-                self.refresh_dashboard()
-            return
-        other_selected = other.selectionModel().selectedRows()
-        if other_selected:
-            other_item = other.item(other_selected[0].row(), 0)
-            host = other_item.text() if other_item else None
-            self.chart.set_selected_host(host)
-            if hasattr(self, "inspector_panel"):
-                self.inspector_panel.set_host(host, self.host_data.get(host) if host else None)
+        selected_hosts = self._get_effective_selected_hosts()
+        sel_cnt = len(selected_hosts)
+        if hasattr(self, "chart_sel_btn"):
+            self.chart_sel_btn.setText(f"Selected ({sel_cnt})" if sel_cnt > 0 else "Selected")
+        if hasattr(self, "chart_clear_sel_btn"):
+            self.chart_clear_sel_btn.setVisible(bool(sel_cnt > 0 or self._pinned_hosts))
+
+        if primary_host and primary_host in selected_hosts:
+            focus_host = primary_host
+        elif self.chart._selected_host and self.chart._selected_host in selected_hosts:
+            focus_host = self.chart._selected_host
         else:
-            self.chart.set_selected_host(None)
-            if hasattr(self, "inspector_panel"):
-                self.inspector_panel.set_host(None, None)
+            focus_host = selected_hosts[0] if selected_hosts else None
+
+        self.chart.set_selected_hosts(selected_hosts, primary=focus_host)
+        if self._chart_mode == "selected":
+            self.chart.set_mode_label(self._mode_label_for("selected", sel_cnt))
+        if hasattr(self, "inspector_panel"):
+            self.inspector_panel.set_host(focus_host, self.host_data.get(focus_host) if focus_host else None)
+        if refresh_chart and self._chart_mode == "selected":
+            self.refresh_dashboard()
+
+    def clear_trace_selection(self):
+        self._pinned_hosts.clear()
+        self._sync_checkboxes_from_pinned()
+        for tbl in (self.table, self.down_table):
+            sel_model = tbl.selectionModel()
+            if sel_model is not None:
+                with QSignalBlocker(tbl), QSignalBlocker(sel_model):
+                    tbl.clearSelection()
+        self.chart.toggle_legend_spotlight(None)
+        self._update_selection_state_and_ui(primary_host=None, refresh_chart=True)
+
+    def _set_rows_pinned(self, hosts: list[str], pinned: bool):
+        changed = False
+        for h in hosts:
+            if not h:
+                continue
+            if pinned and h not in self._pinned_hosts:
+                self._pinned_hosts[h] = None
+                changed = True
+            elif not pinned and h in self._pinned_hosts:
+                self._pinned_hosts.pop(h, None)
+                changed = True
+        if changed:
+            self._sync_checkboxes_from_pinned()
+            if self._chart_mode == "selected":
+                self._sync_row_selection_from_pinned(self.table)
+                self._sync_row_selection_from_pinned(self.down_table)
+            primary = hosts[-1] if (pinned and hosts) else None
+            self._update_selection_state_and_ui(primary_host=primary, refresh_chart=True)
+
+    def _handle_checkbox_toggled(self, table: QTableWidget, item: QTableWidgetItem):
+        if self._updating_table_items or item is None or item.column() != 0:
+            return
+        if not (item.flags() & Qt.ItemIsUserCheckable):
+            return
+        host = item.text().strip()
+        if not host:
+            return
+        is_checked = item.checkState() == Qt.Checked
+        was_pinned = host in self._pinned_hosts
+        if is_checked == was_pinned:
+            return
+        if is_checked:
+            self._pinned_hosts[host] = None
+        else:
+            self._pinned_hosts.pop(host, None)
+
+        self._sync_checkboxes_from_pinned()
+        row = item.row()
+        sel_model = table.selectionModel()
+        if sel_model is not None and row >= 0:
+            idx = table.model().index(row, 0)
+            with QSignalBlocker(table), QSignalBlocker(sel_model):
+                if self._chart_mode == "selected":
+                    cmd = QItemSelectionModel.Select if is_checked else QItemSelectionModel.Deselect
+                    sel_model.select(idx, cmd | QItemSelectionModel.Rows)
+                elif not is_checked:
+                    sel_model.select(idx, QItemSelectionModel.Deselect | QItemSelectionModel.Rows)
+
+        other = self.down_table if table is self.table else self.table
+        other_map = self._down_host_items if other is self.down_table else self._host_items
+        other_item = other_map.get(host)
+        if other_item is not None and other_item.row() >= 0 and other.selectionModel() is not None:
+            o_idx = other.model().index(other_item.row(), 0)
+            with QSignalBlocker(other), QSignalBlocker(other.selectionModel()):
+                if self._chart_mode == "selected":
+                    cmd = QItemSelectionModel.Select if is_checked else QItemSelectionModel.Deselect
+                    other.selectionModel().select(o_idx, cmd | QItemSelectionModel.Rows)
+                elif not is_checked:
+                    other.selectionModel().select(o_idx, QItemSelectionModel.Deselect | QItemSelectionModel.Rows)
+
+        self._update_selection_state_and_ui(
+            primary_host=host if is_checked else None,
+            refresh_chart=True,
+        )
+
+    def _on_table_item_changed(self, item: QTableWidgetItem):
+        self._handle_checkbox_toggled(self.table, item)
+
+    def _on_down_table_item_changed(self, item: QTableWidgetItem):
+        self._handle_checkbox_toggled(self.down_table, item)
+
+    def _on_table_selection_changed(self, table: QTableWidget):
+        if not hasattr(self, "chart") or self._updating_table_items:
+            return
+        other = self.down_table if table is self.table else self.table
+        sel_model = table.selectionModel()
+        selected_rows = {idx.row() for idx in sel_model.selectedRows()} if sel_model else set()
+
+        if self._chart_mode == "selected":
+            other_selected_hosts = set(self._get_table_selected_hosts(other))
+            for r in range(table.rowCount()):
+                if table.isRowHidden(r):
+                    continue
+                it = table.item(r, 0)
+                if it is None:
+                    continue
+                h = it.text().strip()
+                if not h:
+                    continue
+                if r in selected_rows:
+                    self._pinned_hosts[h] = None
+                elif h not in other_selected_hosts:
+                    self._pinned_hosts.pop(h, None)
+            self._sync_checkboxes_from_pinned()
+            # Keep cross-table row selection synced for hosts present in both tables
+            self._sync_row_selection_from_pinned(other)
+            cur_row = table.currentRow()
+            cur_host = None
+            if cur_row in selected_rows and table.item(cur_row, 0) is not None:
+                cur_host = table.item(cur_row, 0).text().strip()
+            self._update_selection_state_and_ui(primary_host=cur_host, refresh_chart=True)
+            return
+
+        if selected_rows:
+            if other.selectionModel() is not None:
+                with QSignalBlocker(other), QSignalBlocker(other.selectionModel()):
+                    other.clearSelection()
+            cur_row = table.currentRow()
+            if cur_row not in selected_rows:
+                cur_row = min(selected_rows)
+            item = table.item(cur_row, 0)
+            host = item.text().strip() if item else None
+            if self._pinned_hosts and len(selected_rows) == 1:
+                # Preserve pinned checkboxes for Selected badge, while inspecting clicked host
+                eff = self._get_effective_selected_hosts()
+                self.chart.set_selected_hosts(eff, primary=host if host in eff else (eff[0] if eff else host))
+                if hasattr(self, "inspector_panel"):
+                    self.inspector_panel.set_host(host, self.host_data.get(host) if host else None)
+            else:
+                self._update_selection_state_and_ui(primary_host=host, refresh_chart=False)
+            return
+
+        other_sel_hosts = self._get_table_selected_hosts(other)
+        if other_sel_hosts:
+            self._update_selection_state_and_ui(primary_host=other_sel_hosts[0], refresh_chart=False)
+        else:
+            self._update_selection_state_and_ui(primary_host=None, refresh_chart=False)
 
     # ------------------------------------------------------------------ Helpers
     _is_down_status = staticmethod(is_down_status)
@@ -3713,9 +4287,12 @@ class PingMonitorApp(QMainWindow):
 
             chart_mode = self._chart_mode
             if "chart_mode" in config:
-                if config["chart_mode"] not in ("all", "worst", "selected"):
-                    raise ValueError("The 'chart_mode' setting must be 'all', 'worst', or 'selected'.")
-                chart_mode = config["chart_mode"]
+                raw_chart_mode = config["chart_mode"]
+                if raw_chart_mode == "all":
+                    raw_chart_mode = "best"
+                if raw_chart_mode not in ("best", "worst", "selected"):
+                    raise ValueError("The 'chart_mode' setting must be 'best', 'worst', or 'selected'.")
+                chart_mode = raw_chart_mode
 
             show_p95_line = self._show_p95_line
             if "show_p95_line" in config:
@@ -3758,9 +4335,11 @@ class PingMonitorApp(QMainWindow):
                 self.p95_toggle_btn.setChecked(show_p95_line)
             self.chart.set_show_p95_line(show_p95_line)
             self._chart_mode = chart_mode
-            if hasattr(self, "chart_all_btn"):
-                {"all": self.chart_all_btn, "worst": self.chart_worst_btn, "selected": self.chart_sel_btn}[chart_mode].setChecked(True)
-            self.chart.set_mode_label({"all": "", "worst": "WORST 10", "selected": "SELECTED HOST"}[chart_mode])
+            self._apply_table_selection_mode_for_chart()
+            if hasattr(self, "chart_best_btn"):
+                {"best": self.chart_best_btn, "worst": self.chart_worst_btn, "selected": self.chart_sel_btn}[chart_mode].setChecked(True)
+            eff_cnt = len(self._get_effective_selected_hosts())
+            self.chart.set_mode(chart_mode, self._mode_label_for(chart_mode, eff_cnt))
             if hasattr(self, "right_tabs"):
                 self.right_tabs.setCurrentIndex(right_tab_index)
 
@@ -3827,13 +4406,15 @@ class PingMonitorApp(QMainWindow):
         self.host_data.clear()
         self._host_items.clear()
         self._down_host_items.clear()
+        self._pinned_hosts.clear()
         self._dirty_hosts.clear()
         self._host_metrics_cache.clear()
         self._last_down_signature = None
         self.table.setRowCount(0)
         self.down_table.setRowCount(0)
-        self.chart.set_selected_host(None)
+        self.chart.set_selected_hosts([])
         self.chart.set_data({}, self.graph_history_points)
+        self._update_selection_state_and_ui(primary_host=None, refresh_chart=False)
         if hasattr(self, "inspector_panel"):
             self.inspector_panel.set_host(None, None)
         self.update_dns_pill(0)
@@ -3850,28 +4431,33 @@ class PingMonitorApp(QMainWindow):
         mono_font = self._mono_font
         numeric_cols = {2, 3, 4, 5, 6, 7, 8, 9, 10}
         right_cols = {2, 3, 4, 5, 6, 7, 8, 9, 10, 12}
+        self._updating_table_items = True
         self.table.setUpdatesEnabled(False)
         try:
-            for host in self.hosts:
-                self.host_data[host] = create_host_record(host, self.graph_history_points)
-                row = self.table.rowCount()
-                self.table.insertRow(row)
-                values = [host, "Queued", "0/0", "—", "0%", "0", "—", "—", "—", "—", "—", "", "-"]
-                sort_vals = {
-                    2: 0, 3: float("inf"), 4: 0.0, 5: 0,
-                    6: float("inf"), 7: float("inf"), 8: float("inf"), 9: float("inf"), 10: float("inf"),
-                }
-                for col, value in enumerate(values):
-                    item = SortableTableWidgetItem(str(value), numeric=col in numeric_cols, sort_value=sort_vals.get(col))
-                    align = Qt.AlignCenter if col == 11 else (Qt.AlignRight if col in right_cols else Qt.AlignLeft)
-                    item.setTextAlignment(align | Qt.AlignVCenter)
-                    item.setForeground(queued_color if col == 1 else text_color)
-                    if col in numeric_cols or col == 12:
-                        item.setFont(mono_font)
-                    self.table.setItem(row, col, item)
-                    if col == 0:
-                        self._host_items[host] = item
+            with QSignalBlocker(self.table):
+                for host in self.hosts:
+                    self.host_data[host] = create_host_record(host, self.graph_history_points)
+                    row = self.table.rowCount()
+                    self.table.insertRow(row)
+                    values = [host, "Queued", "0/0", "—", "0%", "0", "—", "—", "—", "—", "—", "", "-"]
+                    sort_vals = {
+                        2: 0, 3: float("inf"), 4: 0.0, 5: 0,
+                        6: float("inf"), 7: float("inf"), 8: float("inf"), 9: float("inf"), 10: float("inf"),
+                    }
+                    for col, value in enumerate(values):
+                        item = SortableTableWidgetItem(str(value), numeric=col in numeric_cols, sort_value=sort_vals.get(col))
+                        align = Qt.AlignCenter if col == 11 else (Qt.AlignRight if col in right_cols else Qt.AlignLeft)
+                        item.setTextAlignment(align | Qt.AlignVCenter)
+                        item.setForeground(queued_color if col == 1 else text_color)
+                        if col in numeric_cols or col == 12:
+                            item.setFont(mono_font)
+                        if col == 0:
+                            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                            item.setCheckState(Qt.Unchecked)
+                            self._host_items[host] = item
+                        self.table.setItem(row, col, item)
         finally:
+            self._updating_table_items = False
             self.table.setUpdatesEnabled(True)
 
         self.is_monitoring = True
@@ -4069,17 +4655,28 @@ class PingMonitorApp(QMainWindow):
 
     @Slot(str)
     def remove_host_row(self, host: str):
+        was_pinned = host in self._pinned_hosts
+        self._pinned_hosts.pop(host, None)
         col0_item = self._host_items.pop(host, None)
-        if col0_item is not None:
-            row = col0_item.row()
-            if row >= 0:
-                self.table.removeRow(row)
-                return
-        for r in range(self.table.rowCount()):
-            it = self.table.item(r, 0)
-            if it and it.text() == host:
-                self.table.removeRow(r)
-                break
+        removed = False
+        prev_guard = self._updating_table_items
+        self._updating_table_items = True
+        try:
+            if col0_item is not None:
+                row = col0_item.row()
+                if row >= 0:
+                    self.table.removeRow(row)
+                    removed = True
+            if not removed:
+                for r in range(self.table.rowCount()):
+                    it = self.table.item(r, 0)
+                    if it and it.text() == host:
+                        self.table.removeRow(r)
+                        break
+        finally:
+            self._updating_table_items = prev_guard
+        if was_pinned or self._chart_mode == "selected":
+            self._update_selection_state_and_ui(refresh_chart=False)
 
     def on_table_header_clicked(self, col: int):
         header = self.table.horizontalHeader()
@@ -4095,70 +4692,87 @@ class PingMonitorApp(QMainWindow):
         self._active_sort_order = order
         header.setSortIndicatorShown(True)
         header.setSortIndicator(col, order)
-        self.table.sortItems(col, order)
+        prev_guard = self._updating_table_items
+        self._updating_table_items = True
+        try:
+            self.table.sortItems(col, order)
+        finally:
+            self._updating_table_items = prev_guard
 
     @Slot(str, object)
     def update_row(self, host, values, trigger_sort: bool = False, sort_values: dict | None = None):
-        col0_item = self._host_items.get(host)
-        dark = self._is_dark
-        t = _theme_tokens(dark)
-        text_color = QColor(t["text_main"])
-        numeric_cols = {2, 3, 4, 5, 6, 7, 8, 9, 10}
-        right_cols = {2, 3, 4, 5, 6, 7, 8, 9, 10, 12}
-        if col0_item is None:
-            # Re-insert row if host was previously removed (e.g. recovering from a DNS Error)
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            col0_item = SortableTableWidgetItem(str(values[0]))
-            col0_item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-            col0_item.setForeground(text_color)
-            self.table.setItem(row, 0, col0_item)
-            self._host_items[host] = col0_item
-        row = col0_item.row()
-        if row < 0:
-            return
-        mono_font = self._mono_font
+        prev_guard = self._updating_table_items
+        self._updating_table_items = True
+        try:
+            col0_item = self._host_items.get(host)
+            dark = self._is_dark
+            t = _theme_tokens(dark)
+            text_color = QColor(t["text_main"])
+            numeric_cols = {2, 3, 4, 5, 6, 7, 8, 9, 10}
+            right_cols = {2, 3, 4, 5, 6, 7, 8, 9, 10, 12}
+            if col0_item is None:
+                # Re-insert row if host was previously removed (e.g. recovering from a DNS Error)
+                row = self.table.rowCount()
+                self.table.insertRow(row)
+                col0_item = SortableTableWidgetItem(str(values[0]))
+                col0_item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                col0_item.setForeground(text_color)
+                col0_item.setFlags(col0_item.flags() | Qt.ItemIsUserCheckable)
+                col0_item.setCheckState(Qt.Checked if host in self._pinned_hosts else Qt.Unchecked)
+                self.table.setItem(row, 0, col0_item)
+                self._host_items[host] = col0_item
+            row = col0_item.row()
+            if row < 0:
+                return
+            mono_font = self._mono_font
 
-        for col, value in enumerate(values):
-            val_str = str(value)
-            sv = sort_values.get(col) if sort_values else None
-            item = self.table.item(row, col)
-            if item is None:
-                item = SortableTableWidgetItem(val_str, numeric=col in numeric_cols, sort_value=sv)
-                align = Qt.AlignCenter if col == 11 else (Qt.AlignRight if col in right_cols else Qt.AlignLeft)
-                item.setTextAlignment(align | Qt.AlignVCenter)
-                item.setForeground(text_color)
-                if col in numeric_cols or col == 12:
-                    item.setFont(mono_font)
-                self.table.setItem(row, col, item)
-                if col == 0:
-                    self._host_items[host] = item
-            else:
-                if hasattr(item, "set_value"):
-                    item.set_value(val_str, sort_value=sv)
+            for col, value in enumerate(values):
+                val_str = str(value)
+                sv = sort_values.get(col) if sort_values else None
+                item = self.table.item(row, col)
+                if item is None:
+                    item = SortableTableWidgetItem(val_str, numeric=col in numeric_cols, sort_value=sv)
+                    align = Qt.AlignCenter if col == 11 else (Qt.AlignRight if col in right_cols else Qt.AlignLeft)
+                    item.setTextAlignment(align | Qt.AlignVCenter)
+                    item.setForeground(text_color)
+                    if col in numeric_cols or col == 12:
+                        item.setFont(mono_font)
+                    if col == 0:
+                        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                        item.setCheckState(Qt.Checked if host in self._pinned_hosts else Qt.Unchecked)
+                        self._host_items[host] = item
+                    self.table.setItem(row, col, item)
                 else:
-                    if sv is not None:
-                        item.setData(Qt.UserRole, sv)
-                    if item.text() != val_str:
-                        item.setText(val_str)
+                    if col == 0 and not (item.flags() & Qt.ItemIsUserCheckable):
+                        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                        item.setCheckState(Qt.Checked if host in self._pinned_hosts else Qt.Unchecked)
+                    if hasattr(item, "set_value"):
+                        item.set_value(val_str, sort_value=sv)
+                    else:
+                        if sv is not None:
+                            item.setData(Qt.UserRole, sv)
+                        if item.text() != val_str:
+                            item.setText(val_str)
 
-            if col in (3, 4, 5, 10):
-                item.setForeground(self._semantic_cell_color(col, sv, t))
+                if col in (3, 4, 5, 10):
+                    item.setForeground(self._semantic_cell_color(col, sv, t))
 
-        status = str(values[1])
-        status_item = self.table.item(row, 1)
-        if status_item is not None:
-            if status == "Connected":
-                status_item.setForeground(QColor(t["status_ok"]))
-            elif status == "No ICMP Reply":
-                status_item.setForeground(QColor(t["status_warn"]))
-            elif status in ("Queued", "Idle"):
-                status_item.setForeground(QColor(t["text_muted"]))
-            else:
-                status_item.setForeground(QColor(t["status_err"]))
-            status_item.setToolTip(self.host_data.get(host, {}).get("last_error") or "")
+            status = str(values[1])
+            status_item = self.table.item(row, 1)
+            if status_item is not None:
+                if status == "Connected":
+                    status_item.setForeground(QColor(t["status_ok"]))
+                elif status == "No ICMP Reply":
+                    status_item.setForeground(QColor(t["status_warn"]))
+                elif status in ("Queued", "Idle"):
+                    status_item.setForeground(QColor(t["text_muted"]))
+                else:
+                    status_item.setForeground(QColor(t["status_err"]))
+                status_item.setToolTip(self.host_data.get(host, {}).get("last_error") or "")
 
-        self._apply_row_visibility(row)
+            self._apply_row_visibility(row)
+        finally:
+            self._updating_table_items = prev_guard
 
     def _is_host_degraded(self, data: dict, host: str | None = None) -> bool:
         if data.get("last_status") != "Connected":
@@ -4285,51 +4899,65 @@ class PingMonitorApp(QMainWindow):
         if lines:
             QApplication.clipboard().setText("\n".join(lines))
 
-    def _show_table_context_menu(self, pos):
-        item = self.table.itemAt(pos)
+    def _show_host_table_context_menu(self, table: QTableWidget, pos):
+        item = table.itemAt(pos)
         if not item:
             return
         row = item.row()
-        host_item = self.table.item(row, 0)
-        host = host_item.text() if host_item else ""
+        host_item = table.item(row, 0)
+        host = host_item.text().strip() if host_item else ""
+        row_hosts = self._get_table_selected_hosts(table)
+        target_hosts = row_hosts if (host in row_hosts and len(row_hosts) > 1) else ([host] if host else [])
+
         menu = QMenu(self)
+        pin_act = None
+        unpin_act = None
+        plot_sel_act = None
+        clear_sel_act = None
+        if target_hosts:
+            label_target = f"{len(target_hosts)} Rows" if len(target_hosts) > 1 else host
+            if any(h not in self._pinned_hosts for h in target_hosts):
+                pin_act = menu.addAction(f"Add to Selected Trace ({label_target})")
+            if any(h in self._pinned_hosts for h in target_hosts):
+                unpin_act = menu.addAction(f"Remove from Selected Trace ({label_target})")
+            plot_sel_act = menu.addAction(f"Switch to Selected Trace ({label_target})")
+        if self._pinned_hosts or self._get_effective_selected_hosts():
+            clear_sel_act = menu.addAction("Clear All Trace Selections")
+        if any((pin_act, unpin_act, plot_sel_act, clear_sel_act)):
+            menu.addSeparator()
+
         copy_host_act = menu.addAction(f"Copy Host ({host})")
         copy_row_act = menu.addAction("Copy Selected Rows (TSV)")
         menu.addSeparator()
         inspect_act = menu.addAction("Inspect Telemetry Details")
-        action = menu.exec(self.table.viewport().mapToGlobal(pos))
-        if action == copy_host_act:
+        action = menu.exec(table.viewport().mapToGlobal(pos))
+        if action is None:
+            return
+        if action == pin_act:
+            self._set_rows_pinned(target_hosts, True)
+        elif action == unpin_act:
+            self._set_rows_pinned(target_hosts, False)
+        elif action == plot_sel_act:
+            self._set_rows_pinned(target_hosts, True)
+            self.chart_sel_btn.setChecked(True)
+            self._set_chart_mode("selected")
+        elif action == clear_sel_act:
+            self.clear_trace_selection()
+        elif action == copy_host_act:
             QApplication.clipboard().setText(host)
         elif action == copy_row_act:
-            self._copy_table_selection(self.table)
+            self._copy_table_selection(table)
         elif action == inspect_act:
             data = self.host_data.get(host)
             if data:
                 dlg = HostDetailDialog(host, data, dark=self._is_dark, parent=self)
                 dlg.exec()
 
+    def _show_table_context_menu(self, pos):
+        self._show_host_table_context_menu(self.table, pos)
+
     def _show_down_table_context_menu(self, pos):
-        item = self.down_table.itemAt(pos)
-        if not item:
-            return
-        row = item.row()
-        host_item = self.down_table.item(row, 0)
-        host = host_item.text() if host_item else ""
-        menu = QMenu(self)
-        copy_host_act = menu.addAction(f"Copy Host ({host})")
-        copy_row_act = menu.addAction("Copy Selected Rows (TSV)")
-        menu.addSeparator()
-        inspect_act = menu.addAction("Inspect Telemetry Details")
-        action = menu.exec(self.down_table.viewport().mapToGlobal(pos))
-        if action == copy_host_act:
-            QApplication.clipboard().setText(host)
-        elif action == copy_row_act:
-            self._copy_table_selection(self.down_table)
-        elif action == inspect_act:
-            data = self.host_data.get(host)
-            if data:
-                dlg = HostDetailDialog(host, data, dark=self._is_dark, parent=self)
-                dlg.exec()
+        self._show_host_table_context_menu(self.down_table, pos)
 
     def on_table_double_click(self, index):
         row = index.row()
@@ -4429,6 +5057,7 @@ class PingMonitorApp(QMainWindow):
         self.host_data.clear()
         self._host_items.clear()
         self._down_host_items.clear()
+        self._pinned_hosts.clear()
         self._dirty_hosts.clear()
         self._host_metrics_cache.clear()
         self._last_down_signature = None
@@ -4448,8 +5077,9 @@ class PingMonitorApp(QMainWindow):
         self.down_summary_label.setStyleSheet(
             f"color: {t['status_ok']}; font-weight: 600; background: transparent;"
         )
-        self.chart.set_selected_host(None)
+        self.chart.set_selected_hosts([])
         self.chart.set_data({}, self.graph_history_points)
+        self._update_selection_state_and_ui(primary_host=None, refresh_chart=False)
         if hasattr(self, "inspector_panel"):
             self.inspector_panel.set_host(None, None)
         if hasattr(self, "right_tabs"):
@@ -4552,6 +5182,7 @@ class PingMonitorApp(QMainWindow):
 
     def refresh_dashboard(self):
         if not self.host_data:
+            self.chart.set_data({}, self.graph_history_points, total_candidates=0)
             self.update_footer_stats()
             self.update_dns_pill(0)
             return
@@ -4569,7 +5200,12 @@ class PingMonitorApp(QMainWindow):
 
         # Periodic controlled table re-sort (at most once per second, never on raw packet updates)
         if self._active_sort_col is not None:
-            self.table.sortItems(self._active_sort_col, self._active_sort_order)
+            prev_guard = self._updating_table_items
+            self._updating_table_items = True
+            try:
+                self.table.sortItems(self._active_sort_col, self._active_sort_order)
+            finally:
+                self._updating_table_items = prev_guard
 
         self._update_filter_chip_counts()
         up_count = sum(data.get("last_status") == "Connected" for data in self.host_data.values())
@@ -4581,7 +5217,7 @@ class PingMonitorApp(QMainWindow):
         else:
             self.host_count_label.setText(f"{up_count} up / {len(self.host_data)} total")
 
-        # Live telemetry chart according to selected mode ("all", "worst", "selected")
+        # Live telemetry chart according to selected mode ("best", "worst", "selected")
         active_candidates: list[tuple[str, dict]] = []
         candidate_count = 0
         for host, data in self.host_data.items():
@@ -4593,25 +5229,35 @@ class PingMonitorApp(QMainWindow):
 
         chart_targets: dict[str, dict] = {}
         if self._chart_mode == "worst":
-            def _worst_score(item: tuple[str, dict]) -> tuple[float, float]:
-                d = item[1]
-                s = d.get("sent", 0)
-                r = d.get("received", 0)
-                loss = ((s - r) / s * 100.0) if s else 0.0
-                avg = (d["latency_sum"] / d["latency_count"]) if d.get("latency_count") else 9999.0
-                return (loss, avg)
-            for host, data in sorted(active_candidates, key=_worst_score, reverse=True)[:10]:
+            for host, data in rank_worst_hosts(active_candidates, LatencyChart.MAX_HOSTS):
                 chart_targets[host] = data
+            self.chart.set_data(
+                chart_targets,
+                self.graph_history_points,
+                total_candidates=candidate_count,
+                max_hosts=LatencyChart.MAX_HOSTS,
+            )
         elif self._chart_mode == "selected":
-            sel = self.chart._selected_host
-            if sel and sel in self.host_data and self.host_data[sel].get("last_status") != "DNS Error":
-                chart_targets[sel] = self.host_data[sel]
-            elif active_candidates:
-                chart_targets[active_candidates[0][0]] = active_candidates[0][1]
+            selected_hosts = self._get_effective_selected_hosts()
+            for sel in selected_hosts:
+                if sel in self.host_data and self.host_data[sel].get("last_status") != "DNS Error":
+                    chart_targets[sel] = self.host_data[sel]
+            self.chart.set_mode_label(self._mode_label_for("selected", len(selected_hosts)))
+            self.chart.set_data(
+                chart_targets,
+                self.graph_history_points,
+                total_candidates=len(chart_targets),
+                max_hosts=LatencyChart.MAX_SELECTED_HOSTS,
+            )
         else:
-            for host, data in active_candidates[:LatencyChart.MAX_HOSTS]:
+            for host, data in rank_best_hosts(active_candidates, LatencyChart.MAX_HOSTS):
                 chart_targets[host] = data
-        self.chart.set_data(chart_targets, self.graph_history_points, total_candidates=candidate_count)
+            self.chart.set_data(
+                chart_targets,
+                self.graph_history_points,
+                total_candidates=candidate_count,
+                max_hosts=LatencyChart.MAX_HOSTS,
+            )
 
         # Keep embedded inspector live
         if hasattr(self, "inspector_panel") and self.inspector_panel._host:
@@ -4686,69 +5332,77 @@ class PingMonitorApp(QMainWindow):
 
             # In-place down table row synchronization with sorting suspended to prevent mid-loop row shifts
             was_sorting = self.down_table.isSortingEnabled()
+            prev_guard = self._updating_table_items
+            self._updating_table_items = True
             self.down_table.setSortingEnabled(False)
             try:
-                current_down_hosts = {h for h, _ in down_hosts}
-                for host in list(self._down_host_items.keys()):
-                    if host not in current_down_hosts:
-                        item = self._down_host_items.pop(host, None)
-                        if item:
-                            r = item.row()
-                            if r >= 0:
-                                self.down_table.removeRow(r)
+                with QSignalBlocker(self.down_table):
+                    current_down_hosts = {h for h, _ in down_hosts}
+                    for host in list(self._down_host_items.keys()):
+                        if host not in current_down_hosts:
+                            item = self._down_host_items.pop(host, None)
+                            if item:
+                                r = item.row()
+                                if r >= 0:
+                                    self.down_table.removeRow(r)
 
-                if down_hosts:
-                    text_color = QColor(t["text_main"])
-                    mono_font = self._mono_font
-                    for host, data in down_hosts:
-                        sent = data["sent"]
-                        received = data["received"]
-                        loss = round(((sent - received) / sent) * 100, 1) if sent else None
-                        detail = data.get("last_error") or "ICMP Timeout"
-                        values = [
-                            host,
-                            data.get("last_status", "Down"),
-                            data.get("consecutive_fails", 0),
-                            f"{loss}%" if loss is not None else "n/a",
-                            data.get("last_down_time", "-"),
-                            detail,
-                        ]
-                        sort_values = {
-                            2: float(data.get("consecutive_fails", 0)),
-                            3: float(loss if loss is not None else -1),
-                        }
-                        col0 = self._down_host_items.get(host)
-                        if col0 is None or col0.row() < 0:
-                            row = self.down_table.rowCount()
-                            self.down_table.insertRow(row)
-                            for col, value in enumerate(values):
-                                sv = sort_values.get(col)
-                                item = SortableTableWidgetItem(str(value), numeric=col in (2, 3), sort_value=sv)
-                                item.setTextAlignment((Qt.AlignRight if col in (2, 3) else Qt.AlignLeft) | Qt.AlignVCenter)
-                                item.setForeground(text_color)
-                                if col in (2, 3):
-                                    item.setFont(mono_font)
-                                self.down_table.setItem(row, col, item)
-                                if col == 0:
-                                    self._down_host_items[host] = item
-                        else:
-                            row = col0.row()
-                            for col, value in enumerate(values):
-                                sv = sort_values.get(col)
-                                item = self.down_table.item(row, col)
-                                if item and hasattr(item, "set_value"):
-                                    item.set_value(str(value), sort_value=sv)
-                                elif item:
-                                    item.setText(str(value))
-                        status_col_item = self.down_table.item(row, 1)
-                        if status_col_item is not None:
-                            status_val = str(values[1])
-                            if status_val == "No ICMP Reply":
-                                status_col_item.setForeground(QColor(t["status_warn"]))
+                    if down_hosts:
+                        text_color = QColor(t["text_main"])
+                        mono_font = self._mono_font
+                        for host, data in down_hosts:
+                            sent = data["sent"]
+                            received = data["received"]
+                            loss = round(((sent - received) / sent) * 100, 1) if sent else None
+                            detail = data.get("last_error") or "ICMP Timeout"
+                            values = [
+                                host,
+                                data.get("last_status", "Down"),
+                                data.get("consecutive_fails", 0),
+                                f"{loss}%" if loss is not None else "n/a",
+                                data.get("last_down_time", "-"),
+                                detail,
+                            ]
+                            sort_values = {
+                                2: float(data.get("consecutive_fails", 0)),
+                                3: float(loss if loss is not None else -1),
+                            }
+                            col0 = self._down_host_items.get(host)
+                            if col0 is None or col0.row() < 0:
+                                row = self.down_table.rowCount()
+                                self.down_table.insertRow(row)
+                                for col, value in enumerate(values):
+                                    sv = sort_values.get(col)
+                                    item = SortableTableWidgetItem(str(value), numeric=col in (2, 3), sort_value=sv)
+                                    item.setTextAlignment((Qt.AlignRight if col in (2, 3) else Qt.AlignLeft) | Qt.AlignVCenter)
+                                    item.setForeground(text_color)
+                                    if col in (2, 3):
+                                        item.setFont(mono_font)
+                                    if col == 0:
+                                        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                                        item.setCheckState(Qt.Checked if host in self._pinned_hosts else Qt.Unchecked)
+                                        self._down_host_items[host] = item
+                                    self.down_table.setItem(row, col, item)
                             else:
-                                status_col_item.setForeground(QColor(t["status_err"]))
+                                row = col0.row()
+                                for col, value in enumerate(values):
+                                    sv = sort_values.get(col)
+                                    item = self.down_table.item(row, col)
+                                    if item and hasattr(item, "set_value"):
+                                        item.set_value(str(value), sort_value=sv)
+                                    elif item:
+                                        item.setText(str(value))
+                            status_col_item = self.down_table.item(row, 1)
+                            if status_col_item is not None:
+                                status_val = str(values[1])
+                                if status_val == "No ICMP Reply":
+                                    status_col_item.setForeground(QColor(t["status_warn"]))
+                                else:
+                                    status_col_item.setForeground(QColor(t["status_err"]))
             finally:
+                self._updating_table_items = prev_guard
                 self.down_table.setSortingEnabled(was_sorting)
+            if self._chart_mode == "selected" and self._pinned_hosts:
+                self._sync_row_selection_from_pinned(self.down_table)
         self.update_footer_stats()
 
     def update_footer_stats(self):

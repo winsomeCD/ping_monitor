@@ -68,7 +68,7 @@ The monitor runs cross-platform on **Windows**, **Linux**, and **macOS**, automa
 - **Smart DNS caching & pacing** — resolves hostnames once, caches for 5 minutes (`DNS_CACHE_TTL = 300s`), and paces initial queries via semaphore to prevent DNS server/threadpool flooding.
 - **DNS Issue Isolation & Multi-Check Verification** — hostnames with name resolution errors are vetted with multiple DNS lookups, isolated from the live telemetry stream and chart, and tracked in a dedicated DNS Inspector with live filtering, clipboard copy, and export.
 - **Live dashboard** — status, sequence, latency, packet loss, consecutive failures with in-place cell updates.
-- **Latency history chart** — rolling-window graph with per-host colours and legend, automatically capped to the top 20 active targets to maintain 60 FPS even with 500+ host fleets.
+- **Latency history chart** — rolling-window graph with per-host colours, line styles, and scrollable legend supporting **Best 15**, **Worst 15**, and multi-host **Selected** comparison modes at 60 FPS even with 500+ host fleets.
 - **No-reply panel** — shows targets that did not answer ICMP; a timeout does not prove the host is offline.
 - **High-performance table sorting** — $O(1)$ numeric sorting by column without regex parsing; clicking headers (including Packet Loss) sorts immediately without UI freezing, row shifting, or artificial ICMP latency spikes.
 - **Host detail dialog** — double-click a row for stats + recent timeline.
@@ -133,7 +133,7 @@ python ping_monitor.py
 | **Live Telemetry Bar** | Live search filter placed directly alongside the **DNS Issues Pill Badge** (`⚠ X DNS Issues`) |
 | **DNS Inspector Dialog** | Opened via the DNS pill badge; displays all unresolvable hosts, detection timestamp, exact error reason, search bar, and one-click clipboard copy / CSV export |
 | **Live Host Dashboard** | Main table with $O(1)$ smooth column sorting (Host, Status, Sequence, Latency, Loss, Failures); DNS error hosts are isolated to keep telemetry clean |
-| **Latency History** | Custom-painted rolling chart automatically capped to the top 20 active targets to maintain high performance with large fleets |
+| **Latency History** | Custom-painted rolling chart with **Best 15**, **Worst 15**, and multi-target **Selected** trace modes (check boxes or select multiple rows in Live Telemetry) |
 | **No ICMP Reply** | Targets that returned no echo reply before timeout |
 | **Footer** | Aggregate host count and overall loss |
 

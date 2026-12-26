@@ -1224,6 +1224,272 @@ class PingMonitorAppTests(unittest.TestCase):
         self.assertEqual(self.window.density_btn.text(), "Compact")
         self.assertEqual(self.window.table.verticalHeader().defaultSectionSize(), 25)
 
+    def test_best_15_and_worst_15_trace_modes_rank_accurately(self):
+        from core import create_host_record
+
+        self.assertEqual(self.window.chart_best_btn.text(), "Best 15")
+        self.assertEqual(self.window.chart_worst_btn.text(), "Worst 15")
+        self.assertEqual(self.window.chart_sel_btn.text(), "Selected")
+        self.assertEqual(self.window._chart_mode, "best")
+        self.assertEqual(ping_monitor.LatencyChart.MAX_HOSTS, 15)
+
+        self.window._run_id = 301
+        self.window.is_monitoring = True
+
+        # 1 localhost at 0.0ms + 19 healthy Connected hosts (1..19 ms)
+        self.window.host_data["127.0.0.1"] = create_host_record("127.0.0.1", 60)
+        self.window._handle_probe_result(301, "127.0.0.1", ProbeResult("Connected", 0.0))
+        self.window._handle_probe_result(301, "127.0.0.1", ProbeResult("Connected", 0.0))
+
+        for i in range(1, 20):
+            h = f"good-{i:02d}.example"
+            self.window.host_data[h] = create_host_record(h, 60)
+            self.window._handle_probe_result(301, h, ProbeResult("Connected", float(i)))
+            self.window._handle_probe_result(301, h, ProbeResult("Connected", float(i)))
+
+        # 4 lossy hosts (fast 0.4ms when up, but 50% packet loss -> worse than 0% loss!)
+        for i in range(1, 5):
+            h = f"lossy-{i:02d}.example"
+            self.window.host_data[h] = create_host_record(h, 60)
+            self.window._handle_probe_result(301, h, ProbeResult("No ICMP Reply"))
+            self.window._handle_probe_result(301, h, ProbeResult("Connected", 0.4))
+
+        # 4 completely down hosts (100% loss)
+        for i in range(1, 5):
+            h = f"down-{i:02d}.example"
+            self.window.host_data[h] = create_host_record(h, 60)
+            self.window._handle_probe_result(301, h, ProbeResult("No ICMP Reply"))
+            self.window._handle_probe_result(301, h, ProbeResult("No ICMP Reply"))
+
+        self.window.refresh_dashboard()
+        self.application.processEvents()
+
+        # Best 15: localhost (0.0ms) + good-01..good-14 (15 total, zero lossy or down hosts!)
+        best_keys = list(self.window.chart.history.keys())
+        self.assertEqual(len(best_keys), 15)
+        expected_best = ["127.0.0.1"] + [f"good-{i:02d}.example" for i in range(1, 15)]
+        self.assertEqual(best_keys, expected_best)
+
+        # Worst 15: 4 down (100% loss) + 4 lossy (50% loss) + 7 slowest Connected (good-19..good-13)
+        self.window.chart_worst_btn.click()
+        self.application.processEvents()
+        worst_keys = list(self.window.chart.history.keys())
+        self.assertEqual(len(worst_keys), 15)
+        self.assertEqual(set(worst_keys[:4]), {f"down-{i:02d}.example" for i in range(1, 5)})
+        self.assertEqual(set(worst_keys[4:8]), {f"lossy-{i:02d}.example" for i in range(1, 5)})
+        self.assertEqual(worst_keys[8:], [f"good-{i:02d}.example" for i in range(19, 12, -1)])
+
+    def test_selected_mode_multi_click_and_checkbox_interaction(self):
+        from PySide6.QtCore import QPoint
+        from PySide6.QtTest import QTest
+        from core import create_host_record
+
+        self.window.resize(1280, 820)
+        self.window.show()
+        self.window._run_id = 302
+        self.window.is_monitoring = True
+        hosts = [f"node-{i}.example" for i in range(6)]
+        for idx, h in enumerate(hosts):
+            self.window.host_data[h] = create_host_record(h, 60)
+            self.window._handle_probe_result(302, h, ProbeResult("Connected", 10.0 + idx * 5.0))
+        self.window.refresh_dashboard()
+        self.application.processEvents()
+
+        # Switch to Selected with 0 selected hosts -> empty history + clear instructional render
+        self.window.chart_sel_btn.click()
+        self.application.processEvents()
+        self.assertEqual(self.window._chart_mode, "selected")
+        self.assertEqual(len(self.window.chart.history), 0)
+        self.assertEqual(self.window.chart_sel_btn.text(), "Selected")
+        self.assertFalse(self.window.chart_clear_sel_btn.isVisible())
+        self.assertFalse(self.window.chart.grab().isNull())
+
+        # Plain mouse clicks on Row 0, Row 2, Row 4 text (without Ctrl) select all 3 hosts!
+        vp = self.window.table.viewport()
+        for row_idx in (0, 2, 4):
+            rect = self.window.table.visualItemRect(self.window.table.item(row_idx, 0))
+            QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, QPoint(rect.left() + 90, rect.center().y()))
+            self.application.processEvents()
+
+        self.assertEqual(self.window.chart_sel_btn.text(), "Selected (3)")
+        self.assertTrue(self.window.chart_clear_sel_btn.isVisible())
+        self.assertEqual(set(self.window.chart.history.keys()), {"node-0.example", "node-2.example", "node-4.example"})
+        for r_checked in (0, 2, 4):
+            self.assertEqual(self.window.table.item(r_checked, 0).checkState(), Qt.Checked)
+
+        # Click checkbox area on Row 1 -> adds node-1.example (4 traces)
+        rect1 = self.window.table.visualItemRect(self.window.table.item(1, 0))
+        QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, QPoint(rect1.left() + 10, rect1.center().y()))
+        self.application.processEvents()
+        self.assertEqual(self.window.chart_sel_btn.text(), "Selected (4)")
+        self.assertEqual(
+            set(self.window.chart.history.keys()),
+            {"node-0.example", "node-1.example", "node-2.example", "node-4.example"},
+        )
+
+        # Plain click Row 2 text again -> toggles node-2.example OFF (back to 3 traces)
+        rect2 = self.window.table.visualItemRect(self.window.table.item(2, 0))
+        QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, QPoint(rect2.left() + 90, rect2.center().y()))
+        self.application.processEvents()
+        self.assertEqual(self.window.chart_sel_btn.text(), "Selected (3)")
+        self.assertNotIn("node-2.example", self.window.chart.history)
+        self.assertEqual(self.window.table.item(2, 0).checkState(), Qt.Unchecked)
+
+        # Clicking a host in the chart legend spotlights it without wiping out the 3-host selection
+        self.window._on_chart_host_clicked("node-4.example")
+        self.application.processEvents()
+        self.assertEqual(self.window.inspector_panel.host_label.text(), "node-4.example")
+        self.assertEqual(len(self.window.chart.history), 3)
+        self.assertFalse(self.window.chart.grab().isNull())
+
+        # Clear button resets all checkboxes, row highlights, and Selected traces
+        self.window.chart_clear_sel_btn.click()
+        self.application.processEvents()
+        self.assertEqual(self.window.chart_sel_btn.text(), "Selected")
+        self.assertFalse(self.window.chart_clear_sel_btn.isVisible())
+        self.assertEqual(len(self.window.chart.history), 0)
+        for r in range(self.window.table.rowCount()):
+            self.assertEqual(self.window.table.item(r, 0).checkState(), Qt.Unchecked)
+
+    def test_multi_selection_persists_across_filters_sorts_mode_switches_and_dns_retirement(self):
+        from core import create_host_record
+
+        self.window._run_id = 303
+        self.window.is_monitoring = True
+        for h, lat in (
+            ("alpha.example", 12.0),
+            ("bravo.example", 44.0),
+            ("charlie.example", 95.0),
+            ("delta.example", 22.0),
+        ):
+            self.window.host_data[h] = create_host_record(h, 60)
+            self.window._handle_probe_result(303, h, ProbeResult("Connected", lat))
+        self.window.refresh_dashboard()
+
+        # Check alpha & charlie while in Best 15 mode
+        self.window._host_items["alpha.example"].setCheckState(Qt.Checked)
+        self.window._host_items["charlie.example"].setCheckState(Qt.Checked)
+        self.application.processEvents()
+        self.assertEqual(self.window.chart_sel_btn.text(), "Selected (2)")
+
+        # Filter table to only show "delta", hiding alpha & charlie, then check delta
+        self.window.search_box.setText("delta")
+        self.application.processEvents()
+        self.assertTrue(self.window.table.isRowHidden(self.window._host_items["alpha.example"].row()))
+        self.window._host_items["delta.example"].setCheckState(Qt.Checked)
+        self.application.processEvents()
+        self.assertEqual(self.window.chart_sel_btn.text(), "Selected (3)")
+
+        # Clear search filter, switch to Selected mode, and sort by Latency column
+        self.window.search_box.clear()
+        self.window.chart_sel_btn.click()
+        self.window.on_table_header_clicked(3)
+        self.window.refresh_dashboard()
+        self.application.processEvents()
+        self.assertEqual(
+            set(self.window.chart.history.keys()),
+            {"alpha.example", "charlie.example", "delta.example"},
+        )
+
+        # Bounce Best 15 -> Worst 15 -> Selected (3): selection stays intact
+        self.window.chart_best_btn.click()
+        self.window.chart_worst_btn.click()
+        self.window.chart_sel_btn.click()
+        self.application.processEvents()
+        self.assertEqual(
+            set(self.window.chart.history.keys()),
+            {"alpha.example", "charlie.example", "delta.example"},
+        )
+
+        # If charlie hits DNS Error, it is retired from table, pinned selection, and chart
+        self.window._handle_probe_result(
+            303, "charlie.example", ProbeResult("DNS Error", error="NXDOMAIN", packet_sent=False)
+        )
+        self.window.refresh_dashboard()
+        self.application.processEvents()
+        self.assertEqual(self.window.chart_sel_btn.text(), "Selected (2)")
+        self.assertEqual(set(self.window.chart.history.keys()), {"alpha.example", "delta.example"})
+
+    def test_legend_15_fit_wheel_scroll_cap_and_security_config_guards(self):
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QWheelEvent
+        from core import create_host_record
+
+        # 1. Verify all 15 hosts fit in legend without truncation at standard 360px chart height
+        standalone_chart = ping_monitor.LatencyChart()
+        standalone_chart.resize(740, 360)
+        fifteen = {
+            f"h-{i:02d}.example": {"latencies": [5.0 + i, 6.0 + i]}
+            for i in range(15)
+        }
+        standalone_chart.set_mode("best", "BEST 15")
+        standalone_chart.set_data(fifteen, 60, total_candidates=120, max_hosts=15)
+        self.assertFalse(standalone_chart.grab().isNull())
+        self.assertEqual(len(standalone_chart._legend_hit_rects), 15)
+        standalone_chart.close()
+
+        # 2. Stress test 60 selected hosts -> capped at MAX_SELECTED_HOSTS (50) + scrollable legend
+        chart = self.window.chart
+        self.window.resize(1400, 920)
+        self.window.show()
+        self.window._run_id = 304
+        self.window.is_monitoring = True
+        for i in range(60):
+            h = f"bulk-{i:02d}.example"
+            self.window.host_data[h] = create_host_record(h, 60)
+            self.window._handle_probe_result(304, h, ProbeResult("Connected", 10.0 + i))
+        self.window._set_rows_pinned([f"bulk-{i:02d}.example" for i in range(60)], True)
+        self.window.chart_sel_btn.click()
+        self.application.processEvents()
+        self.assertEqual(len(chart.history), ping_monitor.LatencyChart.MAX_SELECTED_HOSTS)
+        self.assertFalse(chart.grab().isNull())
+        self.application.processEvents()
+
+        leg_center = chart._legend_rect.center()
+        wheel_down = QWheelEvent(
+            leg_center,
+            chart.mapToGlobal(leg_center.toPoint()),
+            QPointF(0, 0).toPoint(),
+            QPointF(0, -120).toPoint(),
+            Qt.NoButton,
+            Qt.NoModifier,
+            Qt.NoScrollPhase,
+            False,
+        )
+        chart.wheelEvent(wheel_down)
+        self.assertGreater(chart._legend_scroll_offset, 0)
+
+        # 3. Minimum window width check: chart_bar buttons do not overlap when Selected (60) + Clear visible
+        self.window.resize(self.window.minimumSize())
+        self.window.show()
+        self.application.processEvents()
+        self.assertLessEqual(
+            self.window.chart_clear_sel_btn.geometry().right(),
+            self.window.p95_toggle_btn.geometry().left(),
+        )
+
+        # 4. Config legacy migration ("all" -> "best") and strict untrusted value rejection
+        Path(self.window.CONFIG_FILE).write_text('{"chart_mode": "all"}', encoding="utf-8")
+        self.window.config_warning = None
+        self.window.load_config()
+        self.assertIsNone(self.window.config_warning)
+        self.assertEqual(self.window._chart_mode, "best")
+
+        Path(self.window.CONFIG_FILE).write_text('{"chart_mode": "best"}', encoding="utf-8")
+        self.window.load_config()
+        self.assertIsNone(self.window.config_warning)
+        self.assertEqual(self.window._chart_mode, "best")
+
+        Path(self.window.CONFIG_FILE).write_text('{"chart_mode": "<script>evil</script>"}', encoding="utf-8")
+        self.window.load_config()
+        self.assertIn("chart_mode", self.window.config_warning)
+
+        # 5. Path traversal characters in icon color helpers are strictly stripped
+        url_arrow = ping_monitor._arrow_icon_url("../../etc/passwd", "../../ff00aa")
+        url_check = ping_monitor._check_icon_url("../../ffffff")
+        self.assertNotIn("..", Path(url_arrow).name)
+        self.assertNotIn("..", Path(url_check).name)
+
 
 if __name__ == "__main__":
     unittest.main()
