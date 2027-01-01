@@ -65,11 +65,29 @@ class DNSResolver:
         self._executor: ThreadPoolExecutor | None = None
 
     @staticmethod
-    def is_ip(target: str) -> bool:
-        addr_part = target.split("%", 1)[0] if "%" in target and ":" in target else target
+    def canonical_ip(target: str) -> str | None:
+        if "%" in target:
+            if ":" not in target:
+                return None
+            addr_part, scope = target.split("%", 1)
+            if not scope:
+                raise ValueError(f"Empty IPv6 scope identifier in target: {target!r}")
+            try:
+                parsed = ipaddress.ip_address(addr_part)
+            except ValueError:
+                return None
+            if parsed.version != 6:
+                return None
+            return f"{parsed}%{scope}"
         try:
-            ipaddress.ip_address(addr_part)
-            return True
+            return str(ipaddress.ip_address(target))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def is_ip(target: str) -> bool:
+        try:
+            return DNSResolver.canonical_ip(target) is not None
         except ValueError:
             return False
 
@@ -94,12 +112,15 @@ class DNSResolver:
                     timeout=timeout,
                 )
                 return lookup[0][4][0]
-            except (OSError, asyncio.TimeoutError):
-                lookup = await asyncio.wait_for(
-                    loop.getaddrinfo(target, None, family=socket.AF_INET6, type=socket.SOCK_DGRAM),
-                    timeout=timeout,
-                )
-                return lookup[0][4][0]
+            except (OSError, asyncio.TimeoutError) as e4:
+                try:
+                    lookup = await asyncio.wait_for(
+                        loop.getaddrinfo(target, None, family=socket.AF_INET6, type=socket.SOCK_DGRAM),
+                        timeout=timeout,
+                    )
+                    return lookup[0][4][0]
+                except (OSError, asyncio.TimeoutError) as e6:
+                    raise e4 if isinstance(e4, OSError) else e6
 
         if self._executor is None:
             self._executor = ThreadPoolExecutor(
@@ -371,9 +392,8 @@ class AsyncICMPSession:
         if item is None:
             return
         fut, send_time, expected_token = item
-        if expected_token and len(icmp_payload) >= 8:
-            magic, recv_token = struct.unpack("!II", icmp_payload[:8])
-            if magic != 0x504D4F4E or recv_token != expected_token:
+        if expected_token:
+            if len(icmp_payload) < 8 or struct.unpack("!II", icmp_payload[:8]) != (0x504D4F4E, expected_token):
                 return
         self._pending_v4.pop(key, None)
         if not fut.done():
@@ -431,9 +451,8 @@ class AsyncICMPSession:
         if item is None:
             return
         fut, send_time, expected_token = item
-        if expected_token and len(icmp_payload) >= 8:
-            magic, recv_token = struct.unpack("!II", icmp_payload[:8])
-            if magic != 0x504D4F4E or recv_token != expected_token:
+        if expected_token:
+            if len(icmp_payload) < 8 or struct.unpack("!II", icmp_payload[:8]) != (0x504D4F4E, expected_token):
                 return
         self._pending_v6.pop(key, None)
         if not fut.done():
@@ -568,6 +587,8 @@ class AsyncICMPSession:
         for task in self._receiver_tasks:
             task.cancel()
         self._receiver_tasks.clear()
+        self._pending_v4.clear()
+        self._pending_v6.clear()
         if self._v4_sock is not None:
             try:
                 self._v4_sock.close()
@@ -668,12 +689,13 @@ def normalize_targets(raw_targets: str) -> tuple[list[str], int]:
                 seen.add(normalized)
                 unique_targets.append(ip_str)
         else:
-            normalized = target.casefold()
+            canonical = DNSResolver.canonical_ip(target) or target
+            normalized = canonical.casefold()
             if normalized in seen:
                 duplicate_count += 1
                 continue
             seen.add(normalized)
-            unique_targets.append(target)
+            unique_targets.append(canonical)
 
     return unique_targets, duplicate_count
 
@@ -1155,14 +1177,14 @@ class ProbeEngine:
             return False
         if process.returncode not in (0, 1, -15) and not self._async_stop_event.is_set():
             error_text = stderr or f"fping exited with code {process.returncode}"
-            error_batch = []
-            for target in self.targets:
-                res = ProbeResult("Probe Error", error=error_text, packet_sent=False)
-                if self.on_result is not None:
-                    self.on_result(target, res)
-                error_batch.append((target, res))
-            if error_batch and self.on_batch is not None:
-                self.on_batch(error_batch)
+            resolved_targets = [
+                t for targets in targets_by_address.values() for t in targets
+            ]
+            for target in resolved_targets:
+                await self._emit_result(
+                    target,
+                    ProbeResult("Probe Error", error=error_text, packet_sent=False),
+                )
         return True
 
     def run(self):

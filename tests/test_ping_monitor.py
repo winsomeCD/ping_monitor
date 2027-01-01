@@ -1490,6 +1490,49 @@ class PingMonitorAppTests(unittest.TestCase):
         self.assertNotIn("..", Path(url_arrow).name)
         self.assertNotIn("..", Path(url_check).name)
 
+    def test_audit_regression_fixes(self):
+        from core import create_host_record
+
+        # 1. HostDetailDialog.done() stops its live refresh timer
+        dlg = ping_monitor.HostDetailDialog("8.8.8.8", create_host_record("8.8.8.8"), dark=True)
+        self.assertTrue(dlg._refresh_timer.isActive())
+        dlg.accept()
+        self.assertFalse(dlg._refresh_timer.isActive())
+
+        # 2. clear_history() wipes _event_log and events_table
+        self.window.host_data["8.8.8.8"] = create_host_record("8.8.8.8")
+        self.window._record_event("ERR", "8.8.8.8", "Down")
+        self.window._rebuild_events_table()
+        self.assertGreater(self.window.events_table.rowCount(), 0)
+        self.window._confirm = lambda *args: True
+        self.window.clear_history()
+        self.assertEqual(len(self.window._event_log), 0)
+        self.assertEqual(self.window.events_table.rowCount(), 0)
+        self.assertIn("Events (0)", self.window.right_tabs.tabText(2))
+
+        # 3. toggle_lower_panel() collapses and expands lower splitter
+        self.window.show()
+        self.application.processEvents()
+        self.window.toggle_lower_btn.click()
+        self.assertTrue(self.window._lower_collapsed)
+        self.assertFalse(self.window.lower_splitter.isVisible())
+        self.window.toggle_lower_btn.click()
+        self.assertFalse(self.window._lower_collapsed)
+        self.assertTrue(self.window.lower_splitter.isVisible())
+
+        # 4. DNSIssuesDialog.export_issues() writes atomically with no leftover .tmp files
+        dns_out = Path(self.temporary_directory.name) / "dns_export.csv"
+        dns_dlg = ping_monitor.DNSIssuesDialog(
+            [("bad.invalid", {"last_error": "=cmd", "last_dns_error_time": "2026-12-31 12:00:00"})],
+            dark=True,
+        )
+        with patch.object(ping_monitor.QFileDialog, "getSaveFileName", return_value=(str(dns_out), "CSV Files (*.csv)")):
+            dns_dlg.export_issues()
+        self.assertTrue(dns_out.exists())
+        self.assertEqual(list(Path(self.temporary_directory.name).glob("*.tmp")), [])
+        self.assertIn("'=cmd", dns_out.read_text(encoding="utf-8-sig"))
+        dns_dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

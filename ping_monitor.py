@@ -311,6 +311,12 @@ class SortableTableWidgetItem(QTableWidgetItem):
                 return float(left) < float(right)
             except (ValueError, TypeError):
                 pass
+        u_self = self.data(Qt.UserRole)
+        u_other = getattr(other, "data", lambda r: None)(Qt.UserRole)
+        if isinstance(u_self, str) and isinstance(u_other, str):
+            norm_s = "" if u_self in ("-", "—") else u_self.casefold()
+            norm_o = "" if u_other in ("-", "—") else u_other.casefold()
+            return norm_s < norm_o
         return self.text().casefold() < str(getattr(other, "text", lambda: "")()).casefold()
 
 
@@ -538,6 +544,12 @@ class HostDetailDialog(QDialog):
         if self.log_text.toPlainText() != new_text:
             self.log_text.setText(new_text)
             self.log_text.verticalScrollBar().setValue(self.log_text.verticalScrollBar().maximum())
+
+    def done(self, result):
+        if hasattr(self, "_refresh_timer"):
+            self._refresh_timer.stop()
+        self.deleteLater()
+        super().done(result)
 
     def closeEvent(self, event):
         if hasattr(self, "_refresh_timer"):
@@ -893,34 +905,59 @@ class DNSIssuesDialog(QDialog):
             visible_rows = [
                 row for row in range(self.table.rowCount()) if not self.table.isRowHidden(row)
             ]
-            with open(path, "w", newline="", encoding="utf-8-sig" if is_csv else "utf-8") as f:
-                if is_csv:
-                    writer = csv.writer(f)
-                    writer.writerow([
-                        "Target Hostname",
-                        "Status",
-                        "Error Details",
-                        "Detected Timestamp",
-                    ])
-                    for row in visible_rows:
+            out_path = Path(path)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    "w",
+                    newline="" if is_csv else None,
+                    encoding="utf-8-sig" if is_csv else "utf-8",
+                    dir=out_path.parent,
+                    prefix=f".{out_path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as f:
+                    tmp_path = Path(f.name)
+                    if is_csv:
+                        writer = csv.writer(f)
                         writer.writerow([
-                            _sanitize_csv_cell(self.table.item(row, 0).text() if self.table.item(row, 0) else ""),
-                            _sanitize_csv_cell(self.table.item(row, 1).text() if self.table.item(row, 1) else ""),
-                            _sanitize_csv_cell(self.table.item(row, 2).text() if self.table.item(row, 2) else ""),
-                            _sanitize_csv_cell(self.table.item(row, 3).text() if self.table.item(row, 3) else ""),
+                            "Target Hostname",
+                            "Status",
+                            "Error Details",
+                            "Detected Timestamp",
                         ])
-                else:
-                    f.write(
-                        f"# DNS Resolution Failures Report - {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-                    )
-                    f.write(
-                        f"# Unresolved targets exported: {len(visible_rows)} (of {len(self.dns_issues)} total)\n\n"
-                    )
-                    for row in visible_rows:
-                        host = self.table.item(row, 0).text() if self.table.item(row, 0) else ""
-                        err = self.table.item(row, 2).text() if self.table.item(row, 2) else ""
-                        ts = self.table.item(row, 3).text() if self.table.item(row, 3) else ""
-                        f.write(f"{host:<30} | {err:<40} | {ts}\n")
+                        for row in visible_rows:
+                            writer.writerow([
+                                _sanitize_csv_cell(self.table.item(row, 0).text() if self.table.item(row, 0) else ""),
+                                _sanitize_csv_cell(self.table.item(row, 1).text() if self.table.item(row, 1) else ""),
+                                _sanitize_csv_cell(self.table.item(row, 2).text() if self.table.item(row, 2) else ""),
+                                _sanitize_csv_cell(self.table.item(row, 3).text() if self.table.item(row, 3) else ""),
+                            ])
+                    else:
+                        f.write(
+                            f"# DNS Resolution Failures Report — {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+                        )
+                        f.write(
+                            f"# Unresolved targets exported: {len(visible_rows)} (of {len(self.dns_issues)} total)\n\n"
+                        )
+                        f.write(
+                            f"{'Target Hostname':<30} | {'Status':<12} | {'Detected At':<20} | {'Error Details'}\n"
+                        )
+                        f.write("-" * 95 + "\n")
+                        for row in visible_rows:
+                            host = self.table.item(row, 0).text() if self.table.item(row, 0) else ""
+                            st = self.table.item(row, 1).text() if self.table.item(row, 1) else ""
+                            err = self.table.item(row, 2).text() if self.table.item(row, 2) else ""
+                            ts = self.table.item(row, 3).text() if self.table.item(row, 3) else ""
+                            f.write(f"{host:<30} | {st:<12} | {ts:<20} | {err}\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, out_path)
+                tmp_path = None
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
             t = _theme_tokens(self._dark)
             self.feedback_label.setText(f"✓ Exported to {Path(path).name}")
             self.feedback_label.setStyleSheet(f"color: {t['status_ok']}; font-weight: 600; font-size: 11px;")
@@ -1212,6 +1249,8 @@ class LatencyChart(QWidget):
         self._mode_label: str = "BEST 15"
         self._legend_scroll_offset: int = 0
         self._legend_rect: QRectF = QRectF()
+        self._plot_rect: QRectF = QRectF()
+        self._hover_state: tuple[bool, int] = (False, -1)
         self._legend_hit_rects: list[tuple[QRectF, str]] = []
         self.setMouseTracking(True)
         self.setMinimumSize(240, 220)
@@ -1289,7 +1328,18 @@ class LatencyChart(QWidget):
         self.total_candidates = total_candidates if total_candidates is not None else len(host_data)
         if self._legend_scroll_offset >= max(1, len(self.history)):
             self._legend_scroll_offset = 0
+        self._hover_state = self._compute_hover_state(self._hover_pos)
         self.update()
+
+    def _compute_hover_state(self, pos: QPointF | None) -> tuple[bool, int]:
+        if pos is None or not self.history or self._plot_rect.width() < 20 or not self._plot_rect.contains(pos):
+            return (False, -1)
+        x_slots = max(2, max((len(v) for v in self.history.values()), default=2))
+        if x_slots < 2:
+            return (False, -1)
+        rel_x = (pos.x() - self._plot_rect.left()) / max(1.0, self._plot_rect.width())
+        slot_idx = max(0, min(x_slots - 1, round(rel_x * (x_slots - 1))))
+        return (True, slot_idx)
 
     def wheelEvent(self, event):
         if self._legend_rect.contains(event.position()) and len(self.history) > 1:
@@ -1312,14 +1362,20 @@ class LatencyChart(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        self._hover_pos = event.position()
-        self.update()
+        pos = event.position()
+        new_state = self._compute_hover_state(pos)
+        self._hover_pos = pos
+        if new_state != self._hover_state:
+            self._hover_state = new_state
+            self.update()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event):
         if self._hover_pos is not None:
             self._hover_pos = None
-            self.update()
+            if self._hover_state != (False, -1):
+                self._hover_state = (False, -1)
+                self.update()
         super().leaveEvent(event)
 
     @staticmethod
@@ -1354,6 +1410,7 @@ class LatencyChart(QWidget):
         legend_w = 196 if n_hosts else 0
         left_axis, top_m, bottom_m, right_gap = 56, 32, 28, 10
         plot = self.rect().adjusted(left_axis, top_m, -(legend_w + right_gap + 6), -bottom_m)
+        self._plot_rect = QRectF(plot)
         legend_rect = QRectF(
             self.width() - legend_w - right_gap,
             top_m,
@@ -2000,6 +2057,9 @@ class HostInspectorPanel(QWidget):
                 font-family: "Consolas", monospace;
                 font-size: 11px;
             }}
+            QTextEdit#inspectorLog:focus {{
+                border: 2px solid {t["border_focus"]};
+            }}
             QPushButton#miniToolBtn {{
                 background-color: {t["bg_elevated"]};
                 color: {t["text_main"]};
@@ -2012,6 +2072,9 @@ class HostInspectorPanel(QWidget):
             QPushButton#miniToolBtn:hover {{
                 background-color: {t["bg_hover"]};
                 border-color: {t["border_highlight"]};
+            }}
+            QPushButton#miniToolBtn:focus {{
+                border: 2px solid {t["border_focus"]};
             }}
             QPushButton#miniToolBtn:disabled {{
                 color: {t["disabled_fg"]};
@@ -2324,6 +2387,7 @@ class PingMonitorApp(QMainWindow):
         self._active_sort_order = Qt.AscendingOrder
         self._compact_rows = True
         self._config_collapsed = False
+        self._lower_collapsed = False
         self._status_filter = "all"
         self._chart_mode = "best"
         self._pinned_hosts: dict[str, None] = {}
@@ -2423,13 +2487,23 @@ class PingMonitorApp(QMainWindow):
 
         self.toggle_config_btn = QPushButton("Config ▴")
         self.toggle_config_btn.setObjectName("headerChipBtn")
+        self.toggle_config_btn.setAccessibleName("Toggle configuration bar")
         self.toggle_config_btn.setCursor(Qt.PointingHandCursor)
         self.toggle_config_btn.setFixedHeight(28)
         self.toggle_config_btn.setToolTip("Collapse or expand the target & probe configuration bar")
         self.toggle_config_btn.clicked.connect(self.toggle_config_panel)
 
+        self.toggle_lower_btn = QPushButton("Panels ▴")
+        self.toggle_lower_btn.setObjectName("headerChipBtn")
+        self.toggle_lower_btn.setAccessibleName("Toggle lower telemetry panels")
+        self.toggle_lower_btn.setCursor(Qt.PointingHandCursor)
+        self.toggle_lower_btn.setFixedHeight(28)
+        self.toggle_lower_btn.setToolTip("Collapse or expand lower chart & diagnostic panels to maximize visible host rows")
+        self.toggle_lower_btn.clicked.connect(self.toggle_lower_panel)
+
         self.density_btn = QPushButton("Compact")
         self.density_btn.setObjectName("headerChipBtn")
+        self.density_btn.setAccessibleName("Toggle table row density")
         self.density_btn.setCursor(Qt.PointingHandCursor)
         self.density_btn.setFixedHeight(28)
         self.density_btn.setToolTip("Toggle table row density (Compact 25px / Comfort 32px)")
@@ -2449,6 +2523,7 @@ class PingMonitorApp(QMainWindow):
         self.status_pill.setMinimumWidth(104)
 
         right_box.addWidget(self.toggle_config_btn)
+        right_box.addWidget(self.toggle_lower_btn)
         right_box.addWidget(self.density_btn)
         right_box.addWidget(self.theme_btn)
         right_box.addWidget(self.status_pill)
@@ -2491,6 +2566,7 @@ class PingMonitorApp(QMainWindow):
         row1.addWidget(target_badge)
 
         self.host_entry = QLineEdit()
+        self.host_entry.setAccessibleName("Target hosts, IPs, or CIDRs")
         self.host_entry.setText("8.8.8.8, 1.1.1.1, google.com")
         self.host_entry.setPlaceholderText("Enter target IPs, domains, or CIDRs separated by commas (e.g. 8.8.8.8, 1.1.1.1, 10.0.0.0/24)")
         self.host_entry.setClearButtonEnabled(True)
@@ -2498,6 +2574,7 @@ class PingMonitorApp(QMainWindow):
         row1.addWidget(self.host_entry, 1)
 
         self.import_btn = QPushButton("Import List")
+        self.import_btn.setAccessibleName("Import host list from file")
         self.import_btn.clicked.connect(self.import_hosts_from_file)
         self.import_btn.setObjectName("secondaryBtn")
         self.import_btn.setCursor(Qt.PointingHandCursor)
@@ -2505,6 +2582,7 @@ class PingMonitorApp(QMainWindow):
         row1.addWidget(self.import_btn)
 
         self.save_config_btn = QPushButton("Save Config")
+        self.save_config_btn.setAccessibleName("Save current configuration")
         self.save_config_btn.clicked.connect(self.save_config)
         self.save_config_btn.setObjectName("secondaryBtn")
         self.save_config_btn.setCursor(Qt.PointingHandCursor)
@@ -2512,6 +2590,7 @@ class PingMonitorApp(QMainWindow):
         row1.addWidget(self.save_config_btn)
 
         self.start_btn = QPushButton("Start Monitoring")
+        self.start_btn.setAccessibleName("Start or stop monitoring")
         self.start_btn.setObjectName("primaryBtn")
         self.start_btn.setCursor(Qt.PointingHandCursor)
         self.start_btn.setFixedHeight(32)
@@ -2620,6 +2699,7 @@ class PingMonitorApp(QMainWindow):
         row2.addStretch()
 
         self.clear_btn = QPushButton("Clear")
+        self.clear_btn.setAccessibleName("Clear monitoring history")
         self.clear_btn.clicked.connect(self.clear_history)
         self.clear_btn.setEnabled(False)
         self.clear_btn.setObjectName("secondaryBtn")
@@ -2628,6 +2708,7 @@ class PingMonitorApp(QMainWindow):
         row2.addWidget(self.clear_btn)
 
         self.export_btn = QPushButton("Export")
+        self.export_btn.setAccessibleName("Export telemetry report")
         self.export_btn.setObjectName("exportBtn")
         self.export_btn.setCursor(Qt.PointingHandCursor)
         self.export_btn.setFixedHeight(26)
@@ -2692,7 +2773,8 @@ class PingMonitorApp(QMainWindow):
         self.filter_all_btn.setChecked(True)
 
         self.search_box = QLineEdit()
-        self.search_box.setPlaceholderText("Filter host or status...")
+        self.search_box.setAccessibleName("Filter telemetry hosts or status")
+        self.search_box.setPlaceholderText("Filter host or status (Ctrl+F)...")
         self.search_box.setClearButtonEnabled(True)
         self.search_box.textChanged.connect(self.filter_table)
         self.search_box.setMinimumWidth(150)
@@ -2702,6 +2784,7 @@ class PingMonitorApp(QMainWindow):
         top.addWidget(self.search_box)
 
         self.dns_issues_btn = QPushButton("0 DNS Issues")
+        self.dns_issues_btn.setAccessibleName("Inspect isolated DNS resolution issues")
         self.dns_issues_btn.setObjectName("dnsIssuesBtn")
         self.dns_issues_btn.setCursor(Qt.PointingHandCursor)
         self.dns_issues_btn.setFixedHeight(26)
@@ -2719,6 +2802,7 @@ class PingMonitorApp(QMainWindow):
 
         self.table = QTableWidget()
         self.table.setObjectName("liveTelemetryTable")
+        self.table.setAccessibleName("Live telemetry matrix")
         self.table.setColumnCount(13)
         self.table.setHorizontalHeaderLabels([
             "Host / IP", "Status", "Sent/Recv", "Latency", "Loss %",
@@ -2820,6 +2904,7 @@ class PingMonitorApp(QMainWindow):
         chart_bar.addStretch()
 
         self.p95_toggle_btn = QPushButton("P95 Line")
+        self.p95_toggle_btn.setAccessibleName("Toggle P95 reference line")
         self.p95_toggle_btn.setObjectName("filterChipBtn")
         self.p95_toggle_btn.setCheckable(True)
         self.p95_toggle_btn.setChecked(True)
@@ -2831,6 +2916,7 @@ class PingMonitorApp(QMainWindow):
         chart_layout.addLayout(chart_bar)
 
         self.chart = LatencyChart()
+        self.chart.setAccessibleName("Latency telemetry waveform chart")
         self.chart.set_mode("best", "BEST 15")
         self.chart.host_clicked.connect(self._on_chart_host_clicked)
         chart_layout.addWidget(self.chart, 1)
@@ -2857,6 +2943,7 @@ class PingMonitorApp(QMainWindow):
 
         self.down_table = QTableWidget()
         self.down_table.setObjectName("noReplyTable")
+        self.down_table.setAccessibleName("Targets without ICMP reply")
         self.down_table.setColumnCount(6)
         self.down_table.setHorizontalHeaderLabels(
             ["Host", "Status", "Fails", "Loss", "Last Failed", "Detail"]
@@ -2936,6 +3023,7 @@ class PingMonitorApp(QMainWindow):
 
         self.events_table = QTableWidget()
         self.events_table.setObjectName("eventsTable")
+        self.events_table.setAccessibleName("Live telemetry event stream")
         self.events_table.setColumnCount(4)
         self.events_table.setHorizontalHeaderLabels(["Time", "Lvl", "Host", "Event"])
         self.events_table.verticalHeader().setVisible(False)
@@ -2943,7 +3031,11 @@ class PingMonitorApp(QMainWindow):
         self.events_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.events_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.events_table.setAlternatingRowColors(True)
+        self.events_table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.events_table.setShowGrid(True)
+        self.events_table.setToolTip("Double-click an event row to inspect that target")
+        self.events_table.viewport().setCursor(Qt.PointingHandCursor)
+        self.events_table.doubleClicked.connect(self.on_events_table_double_click)
         eh = self.events_table.horizontalHeader()
         eh.setFixedHeight(28)
         eh.setSectionResizeMode(QHeaderView.Interactive)
@@ -2975,6 +3067,11 @@ class PingMonitorApp(QMainWindow):
         self._config_collapsed = not self._config_collapsed
         self.config_card.setVisible(not self._config_collapsed)
         self.toggle_config_btn.setText("Config ▾" if self._config_collapsed else "Config ▴")
+
+    def toggle_lower_panel(self):
+        self._lower_collapsed = not self._lower_collapsed
+        self.lower_splitter.setVisible(not self._lower_collapsed)
+        self.toggle_lower_btn.setText("Panels ▾" if self._lower_collapsed else "Panels ▴")
 
     def toggle_density(self):
         self._compact_rows = not self._compact_rows
@@ -3498,6 +3595,9 @@ class PingMonitorApp(QMainWindow):
         QTabBar::tab:hover:!selected {{
             background-color: {t["bg_hover"]};
             color: {t["text_main"]};
+        }}
+        QTabBar::tab:focus {{
+            border: 1px solid {t["border_focus"]};
         }}
         QMenu {{
             background-color: {t["bg_card"]};
@@ -4028,6 +4128,7 @@ class PingMonitorApp(QMainWindow):
     def _msg(self, title, text, icon=QMessageBox.Information):
         box = QMessageBox(self)
         box.setWindowTitle(title)
+        box.setTextFormat(Qt.PlainText)
         box.setText(text)
         box.setIcon(icon)
         box.setStandardButtons(QMessageBox.Ok)
@@ -4049,6 +4150,7 @@ class PingMonitorApp(QMainWindow):
     def _confirm(self, title, text):
         box = QMessageBox(self)
         box.setWindowTitle(title)
+        box.setTextFormat(Qt.PlainText)
         box.setText(text)
         box.setIcon(QMessageBox.Question)
         box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
@@ -4058,12 +4160,17 @@ class PingMonitorApp(QMainWindow):
             QMessageBox {{ background-color: {t["bg_card"]}; color: {t["text_main"]}; }}
             QLabel {{ color: {t["text_main"]}; }}
             QPushButton {{
-                background-color: {t["accent"]}; color: #ffffff;
-                border: 1px solid transparent; border-radius: 6px; padding: 6px 16px; min-width: 65px;
+                background-color: {t["bg_elevated"]}; color: {t["text_main"]};
+                border: 1px solid {t["border_subtle"]}; border-radius: 6px; padding: 6px 16px; min-width: 65px;
                 font-weight: 600;
             }}
-            QPushButton:hover {{ background-color: {t["accent_hover"]}; }}
-            QPushButton:pressed {{ background-color: {t["accent_pressed"]}; }}
+            QPushButton:hover {{ background-color: {t["bg_hover"]}; border-color: {t["border_highlight"]}; }}
+            QPushButton:pressed {{ background-color: {t["bg_pressed"]}; }}
+            QPushButton:default {{
+                background-color: {t["accent"]}; color: #ffffff;
+                border: 1px solid transparent;
+            }}
+            QPushButton:default:hover {{ background-color: {t["accent_hover"]}; }}
             QPushButton:focus {{ border: 2px solid {t["border_focus"]}; }}
         """)
         return box.exec() == QMessageBox.Yes
@@ -4187,6 +4294,7 @@ class PingMonitorApp(QMainWindow):
             "dark_theme": self._is_dark,
             "compact_rows": self._compact_rows,
             "config_collapsed": self._config_collapsed,
+            "lower_collapsed": self._lower_collapsed,
             "chart_mode": self._chart_mode,
             "show_p95_line": self._show_p95_line,
             "right_tab_index": self.right_tabs.currentIndex() if hasattr(self, "right_tabs") else 0,
@@ -4285,6 +4393,12 @@ class PingMonitorApp(QMainWindow):
                     raise ValueError("The 'config_collapsed' setting must be true or false.")
                 config_collapsed = config["config_collapsed"]
 
+            lower_collapsed = self._lower_collapsed
+            if "lower_collapsed" in config:
+                if not isinstance(config["lower_collapsed"], bool):
+                    raise ValueError("The 'lower_collapsed' setting must be true or false.")
+                lower_collapsed = config["lower_collapsed"]
+
             chart_mode = self._chart_mode
             if "chart_mode" in config:
                 raw_chart_mode = config["chart_mode"]
@@ -4330,6 +4444,8 @@ class PingMonitorApp(QMainWindow):
                 self.toggle_density()
             if config_collapsed != self._config_collapsed:
                 self.toggle_config_panel()
+            if lower_collapsed != self._lower_collapsed:
+                self.toggle_lower_panel()
             self._show_p95_line = show_p95_line
             if hasattr(self, "p95_toggle_btn"):
                 self.p95_toggle_btn.setChecked(show_p95_line)
@@ -4591,6 +4707,7 @@ class PingMonitorApp(QMainWindow):
                     if update_dns_badge:
                         self.update_dns_pill()
                 self._dirty_hosts.add(target)
+                self._host_metrics_cache.pop(target, None)
                 loss_pct = (
                     round(((data["sent"] - data["received"]) / data["sent"]) * 100, 1)
                     if data["sent"] else None
@@ -4865,6 +4982,13 @@ class PingMonitorApp(QMainWindow):
                 self.host_count_label.setText(f"{up_count} up / {len(self.host_data)} total")
 
     def keyPressEvent(self, event):
+        if event.matches(QKeySequence.Find):
+            self.search_box.setFocus()
+            self.search_box.selectAll()
+            return
+        if event.key() == Qt.Key_Escape and self.focusWidget() == self.search_box and self.search_box.text():
+            self.search_box.clear()
+            return
         if event.matches(QKeySequence.Copy):
             focused = self.focusWidget()
             if focused == self.table or (isinstance(focused, QWidget) and focused.parent() == self.table):
@@ -4872,6 +4996,9 @@ class PingMonitorApp(QMainWindow):
                 return
             elif focused == self.down_table or (isinstance(focused, QWidget) and focused.parent() == self.down_table):
                 self._copy_table_selection(self.down_table)
+                return
+            elif focused == self.events_table or (isinstance(focused, QWidget) and focused.parent() == self.events_table):
+                self._copy_table_selection(self.events_table)
                 return
         super().keyPressEvent(event)
 
@@ -4972,6 +5099,16 @@ class PingMonitorApp(QMainWindow):
     def on_down_table_double_click(self, index):
         row = index.row()
         host_item = self.down_table.item(row, 0)
+        if host_item:
+            host = host_item.text()
+            data = self.host_data.get(host)
+            if data:
+                dlg = HostDetailDialog(host, data, dark=self._is_dark, parent=self)
+                dlg.exec()
+
+    def on_events_table_double_click(self, index):
+        row = index.row()
+        host_item = self.events_table.item(row, 2)
         if host_item:
             host = host_item.text()
             data = self.host_data.get(host)
@@ -5082,6 +5219,10 @@ class PingMonitorApp(QMainWindow):
         self._update_selection_state_and_ui(primary_host=None, refresh_chart=False)
         if hasattr(self, "inspector_panel"):
             self.inspector_panel.set_host(None, None)
+        self._event_log.clear()
+        self._events_dirty = False
+        if hasattr(self, "events_table"):
+            self._rebuild_events_table()
         if hasattr(self, "right_tabs"):
             self.right_tabs.setTabText(0, "No Reply (0)")
         self._update_filter_chip_counts()
@@ -5182,7 +5323,11 @@ class PingMonitorApp(QMainWindow):
 
     def refresh_dashboard(self):
         if not self.host_data:
+            if self._events_dirty and hasattr(self, "events_table"):
+                self._events_dirty = False
+                self._rebuild_events_table()
             self.chart.set_data({}, self.graph_history_points, total_candidates=0)
+            self._update_filter_chip_counts()
             self.update_footer_stats()
             self.update_dns_pill(0)
             return
@@ -5335,6 +5480,7 @@ class PingMonitorApp(QMainWindow):
             prev_guard = self._updating_table_items
             self._updating_table_items = True
             self.down_table.setSortingEnabled(False)
+            self.down_table.setUpdatesEnabled(False)
             try:
                 with QSignalBlocker(self.down_table):
                     current_down_hosts = {h for h, _ in down_hosts}
@@ -5400,6 +5546,7 @@ class PingMonitorApp(QMainWindow):
                                     status_col_item.setForeground(QColor(t["status_err"]))
             finally:
                 self._updating_table_items = prev_guard
+                self.down_table.setUpdatesEnabled(True)
                 self.down_table.setSortingEnabled(was_sorting)
             if self._chart_mode == "selected" and self._pinned_hosts:
                 self._sync_row_selection_from_pinned(self.down_table)

@@ -420,6 +420,41 @@ class ProbeTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_truncated_icmp_token_rejected_and_ipv6_canonicalization(self):
+        import struct
+
+        async def _run():
+            loop = asyncio.get_running_loop()
+            sess = AsyncICMPSession(payload_size=16)
+            sess._v4_is_dgram = False
+            sess._v6_is_dgram = False
+            sess._id = 0x1234
+
+            fut4 = loop.create_future()
+            sess._pending_v4[("192.0.2.10", 7)] = (fut4, 1.0, 0xCAFEBABE)
+            icmp4_short = struct.pack("!BBHHH", 0, 0, 0, 0x1234, 7)
+            ip4 = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 28, 0, 0, 64, 1, 0, b"\xc0\x00\x02\x0a", b"\x7f\x00\x00\x01")
+            sess._process_v4_packet(ip4 + icmp4_short, 1.01, "192.0.2.10")
+            self.assertFalse(fut4.done())
+
+            fut6 = loop.create_future()
+            sess._pending_v6[("2001:db8::1", 9)] = (fut6, 2.0, 0xDEADBEEF)
+            icmp6_short = struct.pack("!BBHHH", 129, 0, 0, 0x1234, 9)
+            sess._process_v6_packet(icmp6_short, 2.01, "2001:0db8::1")
+            self.assertFalse(fut6.done())
+
+            sess.close()
+            self.assertEqual(len(sess._pending_v4), 0)
+            self.assertEqual(len(sess._pending_v6), 0)
+
+        asyncio.run(_run())
+
+        targets, dupes = normalize_targets("2001:0db8::1, 2001:db8::1")
+        self.assertEqual(targets, ["2001:db8::1"])
+        self.assertEqual(dupes, 1)
+        with self.assertRaises(ValueError):
+            DNSResolver.canonical_ip("fe80::1%")
+
 
 class CoreDecouplingTests(unittest.TestCase):
     def test_core_and_probes_work_without_qt(self):
