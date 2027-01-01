@@ -5,5 +5,21 @@
   "timeout": 2.0,
   "history_points": 60,
   "max_concurrent": 300,
-  "dark_theme": true
+  "dark_theme": false,
+  "compact_rows": true,
+  "config_collapsed": false,
+  "chart_mode": "all",
+  "show_p95_line": true,
+  "right_tab_index": 0,
+  "window_width": 1353,
+  "window_height": 783,
+  "is_maximized": false,
+  "vertical_splitter_sizes": [
+    216,
+    320
+  ],
+  "lower_splitter_sizes": [
+    775,
+    544
+  ]
 }
